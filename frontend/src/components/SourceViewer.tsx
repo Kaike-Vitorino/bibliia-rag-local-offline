@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { getPageText, getPdfUrl } from "../api";
 import type { SourceSelection } from "../types";
-import PDFPageViewer from "./PDFPageViewer";
+
+// pdfjs-dist pesa ~370 kB no bundle e so e necessario quando uma fonte PDF e aberta.
+const PDFPageViewer = lazy(() => import("./PDFPageViewer"));
 
 type SourceViewerProps = {
   source: SourceSelection | null;
@@ -135,17 +137,19 @@ export default function SourceViewer({ source, onClose, readerMode = false }: So
         </details>
       ) : null}
       {source.isPdf ? (
-        <PDFPageViewer
-          pdfUrl={getPdfUrl(source.docId)}
-          pageNumber={pageNumber}
-          snippet={source.snippet}
-          highlightQuery={source.highlightQuery || ""}
-          matchIndex={matchIndex}
-          onPageCount={setPageCount}
-          onMatchCount={setMatchCount}
-          zoom={zoom}
-          fitWidth={fitWidth}
-        />
+        <Suspense fallback={<p className="pdf-status">Carregando visualizador...</p>}>
+          <PDFPageViewer
+            pdfUrl={getPdfUrl(source.docId)}
+            pageNumber={pageNumber}
+            snippet={source.snippet}
+            highlightQuery={source.highlightQuery || ""}
+            matchIndex={matchIndex}
+            onPageCount={setPageCount}
+            onMatchCount={setMatchCount}
+            zoom={zoom}
+            fitWidth={fitWidth}
+          />
+        </Suspense>
       ) : (
         <div className="text-source-panel">
           {textLoading ? <p>Carregando texto da fonte...</p> : null}
