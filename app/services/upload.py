@@ -4,6 +4,7 @@ import errno
 import os
 import re
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from fastapi import UploadFile
 
 from app.config import Settings
 from app.services.ingestion import IngestionService
+from app.services.storage import SupabaseStorage
 
 
 ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md"}
@@ -37,12 +39,20 @@ class UploadValidationError(Exception):
 
 
 class UploadService:
-    def __init__(self, settings: Settings, ingestion_service: IngestionService):
+    def __init__(
+        self,
+        settings: Settings,
+        ingestion_service: IngestionService,
+        storage: SupabaseStorage | None = None,
+    ):
         self.settings = settings
         self.ingestion_service = ingestion_service
+        self.storage = storage
         self.max_bytes = max(1, settings.upload_max_mb) * 1024 * 1024
 
-    async def save_and_trigger_ingest(self, upload_file: UploadFile) -> UploadResult:
+    async def save_and_trigger_ingest(
+        self, upload_file: UploadFile, user_id: str | None = None
+    ) -> UploadResult:
         original_name = upload_file.filename or "arquivo"
         sanitized_name = self._sanitize_filename(original_name)
         extension = Path(sanitized_name).suffix.lower()
@@ -98,10 +108,39 @@ class UploadService:
                     status_code=415,
                 )
 
-        job_id, started_new_job = self.ingestion_service.start_ingest_if_idle(str(docs_dir))
+        if self.settings.is_cloud:
+            if self.storage is None:
+                target_path.unlink(missing_ok=True)
+                raise UploadValidationError(
+                    "Storage cloud nao configurado.", status_code=503
+                )
+            object_path = f"documents/{uuid.uuid4().hex}/{sanitized_name}"
+            try:
+                self.storage.upload_path(
+                    target_path,
+                    object_path,
+                    content_type=upload_file.content_type,
+                    upsert=False,
+                )
+            except Exception as exc:
+                raise UploadValidationError(
+                    "Falha ao salvar arquivo no storage privado.", status_code=502
+                ) from exc
+            finally:
+                target_path.unlink(missing_ok=True)
+            job_id = self.ingestion_service.start_storage_ingest(
+                object_path, sanitized_name, requested_by=user_id
+            )
+            started_new_job = True
+            docs_label = f"{self.settings.supabase_storage_bucket}/documents"
+        else:
+            job_id, started_new_job = self.ingestion_service.start_ingest_if_idle(
+                str(docs_dir)
+            )
+            docs_label = self._docs_dir_label(docs_dir)
         return UploadResult(
-            saved_as=target_path.name,
-            docs_dir=self._docs_dir_label(docs_dir),
+            saved_as=sanitized_name,
+            docs_dir=docs_label,
             triggered_ingest=started_new_job,
             job_id=job_id,
         )

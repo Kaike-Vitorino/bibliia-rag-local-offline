@@ -5,10 +5,8 @@ import logging
 import re
 from typing import Any, Generator
 
-import requests
-from fastapi.responses import StreamingResponse
-
 from app.config import Settings
+from app.providers.llm import LLMProvider, create_llm_provider
 
 logger = logging.getLogger(__name__)
 
@@ -81,8 +79,9 @@ EVIDENCE_VALIDATION_SCHEMA_HINT = {
 
 
 class LLMService:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, provider: LLMProvider | None = None):
         self.settings = settings
+        self.provider = provider or create_llm_provider(settings)
 
     def generate_answer(
         self,
@@ -101,25 +100,14 @@ class LLMService:
             retry_mode=retry_mode,
             conversation_history=conversation_history or [],
         )
-        payload = {
-            "model": self.settings.model,
-            "system": SYSTEM_PROMPT,
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",
-            "options": {
-                "temperature": self.settings.temperature,
-                "num_ctx": min(self.settings.num_ctx, 4096),
-            },
-        }
-        response = requests.post(
-            f"{self.settings.ollama_base_url}/api/generate",
-            json=payload,
-            timeout=120,
+        result = self.provider.generate(
+            system=SYSTEM_PROMPT,
+            prompt=prompt,
+            temperature=self.settings.temperature,
+            max_context_tokens=min(self.settings.num_ctx, 4096),
+            json_mode=True,
         )
-        response.raise_for_status()
-        raw = response.json().get("response", "")
-        parsed = self._parse_json(raw)
+        parsed = self._parse_json(result.text)
         if parsed is None:
             logger.warning(
                 "LLM returned non-JSON response. Returning fallback not_found."
@@ -144,35 +132,16 @@ class LLMService:
             retry_mode=retry_mode,
             conversation_history=conversation_history or [],
         )
-        payload = {
-            "model": self.settings.model,
-            "system": SYSTEM_PROMPT,
-            "prompt": prompt,
-            "stream": True,
-            "format": "json",
-            "options": {
-                "temperature": self.settings.temperature,
-                "num_ctx": min(self.settings.num_ctx, 4096),
-            },
-        }
         try:
-            with requests.post(
-                f"{self.settings.ollama_base_url}/api/generate",
-                json=payload,
-                stream=True,
-                timeout=120,
-            ) as r:
-                r.raise_for_status()
-                for line in r.iter_lines():
-                    if line:
-                        try:
-                            data = json.loads(line)
-                            if "response" in data:
-                                yield data["response"]
-                        except json.JSONDecodeError:
-                            continue
+            yield from self.provider.stream(
+                system=SYSTEM_PROMPT,
+                prompt=prompt,
+                temperature=self.settings.temperature,
+                max_context_tokens=min(self.settings.num_ctx, 4096),
+                json_mode=True,
+            )
         except Exception as e:
-            logger.error(f"Streaming error: {e}")
+            logger.error("Streaming error: %s", e)
             raise
 
     def validate_evidence_relevance(
@@ -184,6 +153,12 @@ class LLMService:
     ) -> list[str]:
         if not evidences:
             return []
+        if not self.settings.llm_evidence_validation_enabled:
+            return [
+                str(ev.get("source_id", ""))
+                for ev in evidences[:max_keep]
+                if ev.get("source_id")
+            ]
         compact_evidences: list[dict[str, Any]] = []
         for ev in evidences:
             compact_evidences.append(
@@ -212,27 +187,15 @@ class LLMService:
             f"Evidencias candidatas: {json.dumps(compact_evidences, ensure_ascii=False)}"
         )
 
-        payload = {
-            "model": self.settings.model,
-            "system": "Valide relevancia de evidencias com rigor e retorne apenas JSON.",
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",
-            "options": {
-                "temperature": 0.0,
-                "num_ctx": self.settings.num_ctx,
-            },
-        }
-
         try:
-            response = requests.post(
-                f"{self.settings.ollama_base_url}/api/generate",
-                json=payload,
-                timeout=120,
+            result = self.provider.generate(
+                system="Valide relevancia de evidencias com rigor e retorne apenas JSON.",
+                prompt=prompt,
+                temperature=0.0,
+                max_context_tokens=self.settings.num_ctx,
+                json_mode=True,
             )
-            response.raise_for_status()
-            raw = response.json().get("response", "")
-            parsed = self._parse_json(raw)
+            parsed = self._parse_json(result.text)
             if not parsed:
                 return [
                     str(ev.get("source_id", ""))
@@ -272,6 +235,9 @@ class LLMService:
             return [
                 str(ev.get("source_id", "")) for ev in evidences if ev.get("source_id")
             ]
+
+    def health(self) -> dict[str, Any]:
+        return self.provider.health()
 
     def _build_user_prompt(
         self,

@@ -65,12 +65,19 @@ class RetrievalService:
             terms = heuristic_terms
         focus_terms = self._determine_focus_terms(planned_terms, terms, question)
         fts_query = build_fts_query(terms, question)
-        lexical_candidates = self._lexical_search(fts_query, self.settings.lexical_topn)
+        lexical_candidates = self._lexical_search(
+            fts_query,
+            self.settings.lexical_topn,
+            query_text=" ".join(terms),
+        )
         core_terms = self._select_core_terms(terms)
         if core_terms:
             core_query = build_fts_query(core_terms, question)
             core_candidates = self._lexical_search(
-                core_query, max(8, self.settings.lexical_topn // 2), lexical_boost=0.25
+                core_query,
+                max(8, self.settings.lexical_topn // 2),
+                lexical_boost=0.25,
+                query_text=" ".join(core_terms),
             )
             lexical_candidates.extend(core_candidates)
         vector_candidates = self._vector_search(question, self.settings.vector_topn)
@@ -116,47 +123,62 @@ class RetrievalService:
             "evidences": evidences,
             "all_references": all_references,
             "candidates_count": len(merged),
+            "lexical_candidates_count": len(lexical_candidates),
+            "vector_candidates_count": len(vector_candidates),
+            "final_chunks_count": len(final_chunks),
         }
         self._result_cache.set(cache_key, result)
         return result
 
     def _lexical_search(
-        self, fts_query: str, top_n: int, lexical_boost: float = 0.0
+        self,
+        fts_query: str,
+        top_n: int,
+        lexical_boost: float = 0.0,
+        query_text: str | None = None,
     ) -> list[dict[str, Any]]:
         if not fts_query.strip() or fts_query.strip() == '""':
             return []
         try:
-            rows = self.db.fetchall(
-                """
-                SELECT
-                    c.chunk_id,
-                    c.doc_id,
-                    c.page_start,
-                    c.page_end,
-                    c.text,
-                    c.offsets_json,
-                    d.file_name,
-                    d.file_path,
-                    bm25(chunks_fts) AS bm25_score
-                FROM chunks_fts
-                JOIN chunks c ON c.rowid = chunks_fts.rowid
-                JOIN docs d ON d.id = c.doc_id
-                WHERE chunks_fts MATCH ? AND d.is_enabled = 1
-                ORDER BY bm25_score
-                LIMIT ?
-                """,
-                [fts_query, top_n],
-            )
-        except sqlite3.OperationalError:
+            if getattr(self.db, "is_cloud", False):
+                rows = self.db.lexical_search(query_text or fts_query, top_n)
+            else:
+                rows = self.db.fetchall(
+                    """
+                    SELECT
+                        c.chunk_id,
+                        c.doc_id,
+                        c.page_start,
+                        c.page_end,
+                        c.text,
+                        c.offsets_json,
+                        d.file_name,
+                        d.file_path,
+                        bm25(chunks_fts) AS bm25_score
+                    FROM chunks_fts
+                    JOIN chunks c ON c.rowid = chunks_fts.rowid
+                    JOIN docs d ON d.id = c.doc_id
+                    WHERE chunks_fts MATCH ? AND d.is_enabled = 1
+                    ORDER BY bm25_score
+                    LIMIT ?
+                    """,
+                    [fts_query, top_n],
+                )
+        except (sqlite3.OperationalError, ValueError):
             logger.warning("Invalid FTS query generated: %s", fts_query)
             return []
         results: list[dict[str, Any]] = []
         for rank, row in enumerate(rows):
             base_rank_score = 1.0 / (rank + 1)
-            bm25_score = (
-                float(row["bm25_score"]) if row["bm25_score"] is not None else 0.0
-            )
-            bm25_component = 1.0 / (1.0 + max(0.0, -bm25_score))
+            if getattr(self.db, "is_cloud", False):
+                bm25_component = max(0.0, float(row.get("lexical_rank") or 0.0))
+            else:
+                bm25_score = (
+                    float(row["bm25_score"])
+                    if row["bm25_score"] is not None
+                    else 0.0
+                )
+                bm25_component = 1.0 / (1.0 + max(0.0, -bm25_score))
             lexical_score = max(base_rank_score, bm25_component) + lexical_boost
             results.append(
                 {
@@ -194,7 +216,7 @@ class RetrievalService:
                 d.file_path
             FROM chunks c
             JOIN docs d ON d.id = c.doc_id
-            WHERE c.chunk_id IN ({placeholders}) AND d.is_enabled = 1
+            WHERE c.chunk_id IN ({placeholders}) AND d.is_enabled
             """,
             chunk_ids,
         )
@@ -302,11 +324,15 @@ class RetrievalService:
             return cached
         query = f'"{term.replace(chr(34), " ")}"'
         try:
-            row = self.db.fetchone(
-                "SELECT count(*) AS n FROM chunks_fts WHERE chunks_fts MATCH ?", [query]
-            )
-            value = int(row["n"]) if row else 0
-        except sqlite3.OperationalError:
+            if getattr(self.db, "is_cloud", False):
+                value = int(self.db.term_doc_freq(term))
+            else:
+                row = self.db.fetchone(
+                    "SELECT count(*) AS n FROM chunks_fts WHERE chunks_fts MATCH ?",
+                    [query],
+                )
+                value = int(row["n"]) if row else 0
+        except (sqlite3.OperationalError, ValueError):
             value = 0
         self._term_freq_cache.set(cache_key, value)
         return value

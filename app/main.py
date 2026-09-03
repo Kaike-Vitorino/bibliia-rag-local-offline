@@ -5,26 +5,28 @@ import logging
 import os
 import socket
 import uuid
+from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, Query
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
-from app.db.database import Database
+from app.db.factory import create_database
 from app.models.schemas import (
     ChatCreateRequest,
     ChatHistoryMessage,
     ChatItem,
-    ChatRequest,
-    ChatRenameRequest,
     ChatMessagesResponse,
+    ChatRenameRequest,
+    ChatRequest,
     ChatsResponse,
     DocItem,
-    DocUpdateRequest,
     DocsResponse,
+    DocUpdateRequest,
     HighlightResponse,
     IngestRequest,
     IngestResponse,
@@ -32,6 +34,8 @@ from app.models.schemas import (
     PageTextResponse,
     UploadResponse,
 )
+from app.providers.llm import create_llm_provider
+from app.services.auth import AuthService, UserContext
 from app.services.chat import ChatService
 from app.services.embedding import EmbeddingService
 from app.services.highlights import HighlightService
@@ -39,9 +43,10 @@ from app.services.ingestion import IngestionService
 from app.services.llm import LLMService
 from app.services.query_planner import QueryPlanner
 from app.services.retrieval import RetrievalService
+from app.services.storage import SupabaseStorage
 from app.services.upload import UploadService, UploadValidationError
 from app.services.validation import ResponseValidator
-from app.services.vector_store import VectorStore
+from app.services.vector_store import create_vector_store
 
 logging.basicConfig(
     level=logging.INFO,
@@ -51,27 +56,21 @@ logger = logging.getLogger(__name__)
 
 
 def _detect_lan_ip() -> str | None:
+    if settings.is_cloud:
+        return None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.connect(("8.8.8.8", 80))
         ip = sock.getsockname()[0]
         sock.close()
-        if ip and not ip.startswith("127."):
-            return ip
+        return ip if ip and not ip.startswith("127.") else None
     except Exception:
         return None
-    return None
 
-
-def _build_lan_url() -> str | None:
-    lan_ip = _detect_lan_ip()
-    if not lan_ip:
-        return None
-    return f"http://{lan_ip}:{settings.port}"
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.1.0",
+    version="0.2.0",
     docs_url="/api-docs",
     redoc_url="/api-redoc",
 )
@@ -83,59 +82,194 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-db = Database(settings.db_path)
+db = create_database(settings)
 embedding_service = EmbeddingService(settings)
-vector_store = VectorStore(settings)
-query_planner = QueryPlanner(settings)
+db.configure_embedding_profile(embedding_service.profile)
+vector_store = create_vector_store(settings, db, embedding_service.profile.id)
+llm_provider = create_llm_provider(settings)
+query_planner = QueryPlanner(settings, provider=llm_provider)
 retrieval_service = RetrievalService(
     db, settings, embedding_service, vector_store, query_planner=query_planner
 )
-ingestion_service = IngestionService(db, settings, embedding_service, vector_store)
-llm_service = LLMService(settings)
+storage = SupabaseStorage(settings) if settings.is_cloud else None
+ingestion_service = IngestionService(
+    db, settings, embedding_service, vector_store, storage=storage
+)
+llm_service = LLMService(settings, provider=llm_provider)
 validator = ResponseValidator()
 chat_service = ChatService(db, retrieval_service, llm_service, validator)
 highlight_service = HighlightService(db)
-upload_service = UploadService(settings, ingestion_service)
+upload_service = UploadService(settings, ingestion_service, storage=storage)
+auth_service = AuthService(settings, db)
+
+
+def current_user(authorization: str | None = Header(default=None)) -> UserContext:
+    return auth_service.authenticate(authorization)
+
+
+def current_admin(user: UserContext = Depends(current_user)) -> UserContext:
+    return auth_service.require_admin(user)
+
+
+def _check_rate_limit(user: UserContext, action: str) -> None:
+    if not settings.is_cloud:
+        return
+    per_minute = settings.rate_limit_questions_per_minute if action == "question" else None
+    per_day = (
+        settings.rate_limit_questions_per_day
+        if action == "question"
+        else settings.rate_limit_uploads_per_day
+    )
+    allowed, window = db.check_rate_limit(
+        user.id, action, per_minute=per_minute, per_day=per_day
+    )
+    if not allowed:
+        retry_after = "60" if window == "minute" else "3600"
+        raise HTTPException(
+            status_code=429,
+            detail="Limite temporario atingido. Tente novamente mais tarde.",
+            headers={"Retry-After": retry_after},
+        )
+
+
+def _owns_chat(chat_id: str, user: UserContext) -> dict[str, Any]:
+    row = db.fetchone(
+        "SELECT id, title, user_id, created_at, updated_at FROM conversations WHERE id = ?",
+        [chat_id],
+    )
+    if row is None or str(row["user_id"]) != user.id:
+        raise HTTPException(status_code=404, detail="Chat nao encontrado.")
+    return dict(row)
+
+
+def _record_last_llm_usage(user_id: str, previous: Any) -> None:
+    if not settings.is_cloud:
+        return
+    result = llm_provider.last_result
+    if result is None or result is previous:
+        return
+    usage = result.usage or {}
+    db.record_usage(
+        provider=result.provider,
+        model=result.model,
+        operation="chat",
+        input_units=int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
+        output_units=int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
+        estimated_cost_usd=0.0,
+        user_id=user_id,
+        metadata={"fallback_count": result.fallback_count, "free_only": True},
+    )
+
+
+def _chat_fallback(conversation_id: str, question: str) -> dict[str, Any]:
+    fallback = validator.minimal_not_found()
+    return {
+        "conversation_id": conversation_id,
+        "question": question,
+        "searched_terms": [],
+        "all_references": [],
+        "not_found": fallback["not_found"],
+        "message": "nao encontrado nos documentos",
+        "synopsis": fallback["synopsis"],
+        "key_points": fallback["key_points"],
+        "suggested_qa": fallback["suggested_qa"],
+        "claims": fallback["claims"],
+        "sources": fallback["sources"],
+    }
 
 
 @app.on_event("startup")
 def startup_event() -> None:
-    loaded = vector_store.load()
-    if not loaded:
-        logger.info(
-            "No persisted FAISS index found. Rebuilding from SQLite embeddings."
-        )
+    if settings.is_cloud:
+        return
+    if not vector_store.load():
+        logger.info("No persisted FAISS index found. Rebuilding from SQLite embeddings.")
         vector_store.rebuild_from_db(db)
 
 
-@app.get("/health")
-def health() -> dict[str, str | int]:
+def _basic_health() -> dict[str, Any]:
     return {
         "status": "ok",
+        "mode": settings.app_mode,
         "pid": os.getpid(),
         "build_hash": os.getenv("APP_BUILD_HASH", ""),
-        "lan_url": _build_lan_url() or "",
+        "llm_provider": settings.llm_provider,
+        "embedding_provider": settings.embedding_provider,
+        "lan_url": (
+            f"http://{_detect_lan_ip()}:{settings.port}" if _detect_lan_ip() else ""
+        ),
+    }
+
+
+@app.get("/health")
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return _basic_health()
+
+
+@app.get("/api/health/admin")
+def admin_health(_: UserContext = Depends(current_admin)) -> dict[str, Any]:
+    counts = db.fetchone(
+        """
+        SELECT
+          (SELECT count(*) FROM docs) AS docs,
+          (SELECT count(*) FROM chunks) AS chunks,
+          (SELECT count(*) FROM embeddings) AS embeddings
+        """
+    )
+    return {
+        **_basic_health(),
+        "database": db.health(),
+        "storage": storage.health() if storage else {"ok": True, "backend": "filesystem"},
+        "llm": llm_service.health(),
+        "embedding": embedding_service.health(),
+        "embedding_profile": {
+            "id": embedding_service.profile.id,
+            "model": embedding_service.profile.model,
+            "dimensions": embedding_service.profile.dimensions,
+        },
+        "counts": dict(counts) if counts else {},
+    }
+
+
+@app.get("/api/auth/config")
+def auth_config() -> dict[str, Any]:
+    return {
+        "required": settings.auth_required,
+        "supabase_url": settings.supabase_url if settings.is_cloud else "",
+        "publishable_key": settings.supabase_publishable_key if settings.is_cloud else "",
+        "email_suffix": "@biblioai.local",
+        "signup_enabled": False,
     }
 
 
 @app.post("/ingest", response_model=IngestResponse)
-def ingest(request: IngestRequest | None = None) -> IngestResponse:
-    docs_path = request.docs_path if request else None
-    job_id = ingestion_service.start_ingest(docs_path)
+def ingest(
+    request: IngestRequest | None = None,
+    _: UserContext = Depends(current_admin),
+) -> IngestResponse:
+    if settings.is_cloud:
+        raise HTTPException(
+            status_code=409,
+            detail="No cloud, envie o documento por /upload para criar um job retomavel.",
+        )
+    job_id = ingestion_service.start_ingest(request.docs_path if request else None)
     return IngestResponse(job_id=job_id, status="queued")
 
 
 @app.post("/upload", response_model=UploadResponse)
-async def upload_document(file: UploadFile = File(...)) -> UploadResponse:
+async def upload_document(
+    file: UploadFile = File(...),
+    user: UserContext = Depends(current_user),
+) -> UploadResponse:
+    _check_rate_limit(user, "upload")
     try:
-        result = await upload_service.save_and_trigger_ingest(file)
+        result = await upload_service.save_and_trigger_ingest(file, user_id=user.id)
     except UploadValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except Exception as exc:
         logger.exception("Unhandled upload failure")
-        raise HTTPException(
-            status_code=500, detail="Falha ao processar upload do arquivo."
-        ) from exc
+        raise HTTPException(status_code=500, detail="Falha ao processar upload.") from exc
     return UploadResponse(
         ok=True,
         saved_as=result.saved_as,
@@ -146,7 +280,10 @@ async def upload_document(file: UploadFile = File(...)) -> UploadResponse:
 
 
 @app.get("/ingest/status", response_model=IngestStatusResponse)
-def ingest_status_latest(job_id: str | None = None) -> IngestStatusResponse:
+def ingest_status_latest(
+    job_id: str | None = None,
+    _: UserContext = Depends(current_user),
+) -> IngestStatusResponse:
     status = (
         ingestion_service.get_job_status(job_id)
         if job_id
@@ -158,291 +295,285 @@ def ingest_status_latest(job_id: str | None = None) -> IngestStatusResponse:
 
 
 @app.get("/ingest/{job_id}", response_model=IngestStatusResponse)
-def ingest_status(job_id: str) -> IngestStatusResponse:
+def ingest_status(
+    job_id: str, _: UserContext = Depends(current_user)
+) -> IngestStatusResponse:
     status = ingestion_service.get_job_status(job_id)
     if status is None:
         raise HTTPException(status_code=404, detail="Ingest job not found.")
     return IngestStatusResponse(**status)
 
 
-@app.post("/chat", response_model=None)
-def chat(request: ChatRequest, stream: bool = Query(False)):
-    if stream:
-        return StreamingResponse(
-            chat_service.answer_stream(
-                question=request.question, conversation_id=request.conversation_id
-            ),
-            media_type="application/x-ndjson",
-        )
+@app.post("/ingest/{job_id}/continue", response_model=IngestStatusResponse)
+def continue_ingest(
+    job_id: str, user: UserContext = Depends(current_user)
+) -> IngestStatusResponse:
+    if not settings.is_cloud:
+        raise HTTPException(status_code=409, detail="O modo local processa jobs em background.")
+    row = db.fetchone("SELECT requested_by FROM ingest_jobs WHERE id = ?", [job_id])
+    if row is None or (not user.is_admin and str(row["requested_by"]) != user.id):
+        raise HTTPException(status_code=404, detail="Ingest job not found.")
     try:
-        return chat_service.answer(
-            question=request.question, conversation_id=request.conversation_id
+        return IngestStatusResponse(**ingestion_service.continue_storage_ingest(job_id))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Ingest job not found.") from exc
+
+
+@app.post("/ingest/{job_id}/retry", response_model=IngestStatusResponse)
+def retry_ingest(
+    job_id: str, user: UserContext = Depends(current_user)
+) -> IngestStatusResponse:
+    if not settings.is_cloud:
+        raise HTTPException(status_code=409, detail="O modo local gerencia retries no processo.")
+    row = db.fetchone("SELECT requested_by FROM ingest_jobs WHERE id = ?", [job_id])
+    if row is None or (not user.is_admin and str(row["requested_by"]) != user.id):
+        raise HTTPException(status_code=404, detail="Ingest job not found.")
+    try:
+        return IngestStatusResponse(**ingestion_service.retry_storage_ingest(job_id))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Ingest job not found.") from exc
+
+
+@app.post("/chat", response_model=None)
+def chat(
+    request: ChatRequest,
+    stream: bool = Query(False),
+    user: UserContext = Depends(current_user),
+):
+    _check_rate_limit(user, "question")
+    if request.conversation_id:
+        _owns_chat(request.conversation_id, user)
+    previous = llm_provider.last_result
+    if stream:
+        def event_stream() -> Generator[str, None, None]:
+            yield from chat_service.answer_stream(
+                request.question, request.conversation_id, user_id=user.id
+            )
+            _record_last_llm_usage(user.id, previous)
+
+        return StreamingResponse(event_stream(), media_type="application/x-ndjson")
+    try:
+        result = chat_service.answer(
+            request.question, request.conversation_id, user_id=user.id
         )
+        _record_last_llm_usage(user.id, previous)
+        return result
     except Exception:
         logger.exception("Unhandled chat failure")
-        fallback = validator.minimal_not_found()
-        return {
-            "conversation_id": request.conversation_id or "",
-            "question": request.question,
-            "searched_terms": [],
-            "all_references": [],
-            "not_found": fallback["not_found"],
-            "message": "não encontrado nos documentos",
-            "synopsis": fallback["synopsis"],
-            "key_points": fallback["key_points"],
-            "suggested_qa": fallback["suggested_qa"],
-            "claims": fallback["claims"],
-            "sources": fallback["sources"],
-        }
+        return _chat_fallback(request.conversation_id or "", request.question)
 
 
 @app.get("/chats", response_model=ChatsResponse)
-def list_chats() -> ChatsResponse:
+def list_chats(user: UserContext = Depends(current_user)) -> ChatsResponse:
     rows = db.fetchall(
         """
-        SELECT id, title, created_at, updated_at
-        FROM conversations
+        SELECT id, title, created_at, updated_at FROM conversations
+        WHERE user_id = ?
         ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC
-        """
+        """,
+        [user.id],
     )
-    chats = [
-        ChatItem(
-            id=str(row["id"]),
-            title=str(row["title"] or "Novo chat"),
-            created_at=str(row["created_at"]),
-            updated_at=str(row["updated_at"] or row["created_at"]),
-        )
-        for row in rows
-    ]
-    return ChatsResponse(chats=chats)
+    return ChatsResponse(
+        chats=[
+            ChatItem(
+                id=str(row["id"]),
+                title=str(row["title"] or "Novo chat"),
+                created_at=str(row["created_at"]),
+                updated_at=str(row["updated_at"] or row["created_at"]),
+            )
+            for row in rows
+        ]
+    )
 
 
 @app.post("/chats", response_model=ChatItem)
-def create_chat(request: ChatCreateRequest | None = None) -> ChatItem:
+def create_chat(
+    request: ChatCreateRequest | None = None,
+    user: UserContext = Depends(current_user),
+) -> ChatItem:
     chat_id = f"conv_{uuid.uuid4().hex}"
-    title = (request.title if request else None) or "Novo chat"
-    title = title.strip() or "Novo chat"
+    title = ((request.title if request else None) or "Novo chat").strip() or "Novo chat"
     db.execute(
-        """
-        INSERT INTO conversations(id, title, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        """,
-        [chat_id, title[:120]],
+        "INSERT INTO conversations(id, user_id, title, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+        [chat_id, user.id, title[:120]],
     )
-    row = db.fetchone(
-        "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
-        [chat_id],
-    )
-    if row is None:
-        raise HTTPException(status_code=500, detail="Falha ao criar chat.")
+    row = _owns_chat(chat_id, user)
     return ChatItem(
-        id=str(row["id"]),
-        title=str(row["title"] or "Novo chat"),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"] or row["created_at"]),
+        id=str(row["id"]), title=str(row["title"]),
+        created_at=str(row["created_at"]), updated_at=str(row["updated_at"]),
     )
 
 
 @app.patch("/chats/{chat_id}", response_model=ChatItem)
-def rename_chat(chat_id: str, request: ChatRenameRequest) -> ChatItem:
-    row = db.fetchone("SELECT id FROM conversations WHERE id = ?", [chat_id])
-    if row is None:
-        raise HTTPException(status_code=404, detail="Chat nao encontrado.")
+def rename_chat(
+    chat_id: str,
+    request: ChatRenameRequest,
+    user: UserContext = Depends(current_user),
+) -> ChatItem:
+    _owns_chat(chat_id, user)
     title = request.title.strip()
     if not title:
         raise HTTPException(status_code=400, detail="Titulo nao pode ser vazio.")
     db.execute(
-        """
-        UPDATE conversations
-        SET title = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        """,
+        "UPDATE conversations SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         [title[:120], chat_id],
     )
-    updated = db.fetchone(
-        "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
-        [chat_id],
-    )
-    if updated is None:
-        raise HTTPException(status_code=500, detail="Falha ao atualizar chat.")
+    row = _owns_chat(chat_id, user)
     return ChatItem(
-        id=str(updated["id"]),
-        title=str(updated["title"] or "Novo chat"),
-        created_at=str(updated["created_at"]),
-        updated_at=str(updated["updated_at"] or updated["created_at"]),
+        id=str(row["id"]), title=str(row["title"]),
+        created_at=str(row["created_at"]), updated_at=str(row["updated_at"]),
     )
 
 
 @app.delete("/chats/{chat_id}")
-def delete_chat(chat_id: str) -> dict[str, bool]:
-    row = db.fetchone("SELECT id FROM conversations WHERE id = ?", [chat_id])
-    if row is None:
-        raise HTTPException(status_code=404, detail="Chat nao encontrado.")
+def delete_chat(
+    chat_id: str, user: UserContext = Depends(current_user)
+) -> dict[str, bool]:
+    _owns_chat(chat_id, user)
     db.execute("DELETE FROM conversations WHERE id = ?", [chat_id])
     return {"ok": True}
 
 
 @app.get("/chats/{chat_id}/messages", response_model=ChatMessagesResponse)
-def get_chat_messages(chat_id: str) -> ChatMessagesResponse:
-    row = db.fetchone("SELECT id FROM conversations WHERE id = ?", [chat_id])
-    if row is None:
-        raise HTTPException(status_code=404, detail="Chat nao encontrado.")
+def get_chat_messages(
+    chat_id: str, user: UserContext = Depends(current_user)
+) -> ChatMessagesResponse:
+    _owns_chat(chat_id, user)
     rows = db.fetchall(
         """
-        SELECT id, role, content_json, created_at
-        FROM messages
-        WHERE conversation_id = ?
-        ORDER BY created_at ASC, id ASC
+        SELECT id, role, content_json, created_at FROM messages
+        WHERE conversation_id = ? ORDER BY created_at ASC, id ASC
         """,
         [chat_id],
     )
     messages: list[ChatHistoryMessage] = []
-    for msg_row in rows:
+    for row in rows:
         try:
-            content = json.loads(msg_row["content_json"] or "{}")
-            if not isinstance(content, dict):
-                content = {}
-        except Exception:
+            content = json.loads(row["content_json"] or "{}")
+            content = content if isinstance(content, dict) else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
             content = {}
         messages.append(
             ChatHistoryMessage(
-                id=str(msg_row["id"]),
-                role=str(msg_row["role"]),
-                content=content,
-                created_at=str(msg_row["created_at"]),
+                id=str(row["id"]), role=str(row["role"]), content=content,
+                created_at=str(row["created_at"]),
             )
         )
     return ChatMessagesResponse(chat_id=chat_id, messages=messages)
 
 
 @app.post("/chats/{chat_id}/messages", response_model=None)
-def post_chat_message(chat_id: str, request: ChatRequest, stream: bool = Query(False)):
-    row = db.fetchone("SELECT id FROM conversations WHERE id = ?", [chat_id])
-    if row is None:
-        raise HTTPException(status_code=404, detail="Chat nao encontrado.")
-    if stream:
-        return StreamingResponse(
-            chat_service.answer_stream(
-                question=request.question, conversation_id=chat_id
-            ),
-            media_type="application/x-ndjson",
-        )
-    try:
-        return chat_service.answer(question=request.question, conversation_id=chat_id)
-    except Exception:
-        logger.exception("Unhandled chat message failure")
-        fallback = validator.minimal_not_found()
-        return {
-            "conversation_id": chat_id,
-            "question": request.question,
-            "searched_terms": [],
-            "all_references": [],
-            "not_found": fallback["not_found"],
-            "message": "nao encontrado nos documentos",
-            "synopsis": fallback["synopsis"],
-            "key_points": fallback["key_points"],
-            "suggested_qa": fallback["suggested_qa"],
-            "claims": fallback["claims"],
-            "sources": fallback["sources"],
-        }
+def post_chat_message(
+    chat_id: str,
+    request: ChatRequest,
+    stream: bool = Query(False),
+    user: UserContext = Depends(current_user),
+):
+    _owns_chat(chat_id, user)
+    forwarded = ChatRequest(question=request.question, conversation_id=chat_id)
+    return chat(forwarded, stream=stream, user=user)
 
 
 @app.get("/docs", response_model=DocsResponse)
-def list_docs() -> DocsResponse:
+def list_docs(_: UserContext = Depends(current_user)) -> DocsResponse:
     rows = db.fetchall(
         "SELECT id, file_path, file_name, sha256, page_count, is_enabled FROM docs ORDER BY file_name"
     )
-    docs = [
-        DocItem(
-            id=row["id"],
-            file_path=row["file_path"],
-            file_name=row["file_name"],
-            sha256=row["sha256"],
-            page_count=row["page_count"],
-            is_enabled=bool(row["is_enabled"]),
-        )
-        for row in rows
-    ]
-    return DocsResponse(docs=docs)
+    return DocsResponse(
+        docs=[
+            DocItem(
+                id=str(row["id"]), file_path=str(row["file_path"]),
+                file_name=str(row["file_name"]), sha256=str(row["sha256"]),
+                page_count=int(row["page_count"]), is_enabled=bool(row["is_enabled"]),
+            )
+            for row in rows
+        ]
+    )
 
 
 @app.patch("/docs/{doc_id}", response_model=DocItem)
-def update_doc(doc_id: str, request: DocUpdateRequest) -> DocItem:
-    row = db.fetchone("SELECT id FROM docs WHERE id = ?", [doc_id])
-    if row is None:
+def update_doc(
+    doc_id: str,
+    request: DocUpdateRequest,
+    _: UserContext = Depends(current_admin),
+) -> DocItem:
+    if db.fetchone("SELECT id FROM docs WHERE id = ?", [doc_id]) is None:
         raise HTTPException(status_code=404, detail="Document not found.")
     db.execute(
         "UPDATE docs SET is_enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        [1 if request.is_enabled else 0, doc_id],
+        [request.is_enabled if settings.is_cloud else int(request.is_enabled), doc_id],
     )
-    updated = db.fetchone(
+    row = db.fetchone(
         "SELECT id, file_path, file_name, sha256, page_count, is_enabled FROM docs WHERE id = ?",
         [doc_id],
     )
-    if updated is None:
+    if row is None:
         raise HTTPException(status_code=500, detail="Failed to update document.")
-    return DocItem(
-        id=updated["id"],
-        file_path=updated["file_path"],
-        file_name=updated["file_name"],
-        sha256=updated["sha256"],
-        page_count=updated["page_count"],
-        is_enabled=bool(updated["is_enabled"]),
-    )
+    return DocItem(**dict(row))
 
 
 @app.delete("/docs/{doc_id}")
-def delete_doc(doc_id: str) -> dict[str, bool]:
+def delete_doc(
+    doc_id: str, _: UserContext = Depends(current_admin)
+) -> dict[str, bool]:
     row = db.fetchone("SELECT id, file_path FROM docs WHERE id = ?", [doc_id])
     if row is None:
         raise HTTPException(status_code=404, detail="Document not found.")
-    file_path = Path(str(row["file_path"]))
     db.execute("DELETE FROM docs WHERE id = ?", [doc_id])
-    try:
-        if file_path.exists():
-            file_path.unlink()
-    except Exception:
-        logger.warning("Failed to remove file from disk: %s", file_path)
-    vector_store.rebuild_from_db(db)
+    if settings.is_cloud and storage:
+        try:
+            storage.remove(str(row["file_path"]))
+        except Exception:
+            logger.warning("Database row deleted but Storage cleanup failed for %s", row["file_path"])
+    else:
+        try:
+            Path(str(row["file_path"])).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Failed to remove local file %s", row["file_path"])
+        vector_store.rebuild_from_db(db)
     return {"ok": True}
 
 
-@app.get("/docs/{doc_id}/pdf")
-def get_doc_pdf(doc_id: str) -> FileResponse:
+@app.get("/docs/{doc_id}/pdf", response_model=None)
+def get_doc_pdf(doc_id: str, _: UserContext = Depends(current_user)):
     row = db.fetchone("SELECT file_path, file_name FROM docs WHERE id = ?", [doc_id])
     if row is None:
         raise HTTPException(status_code=404, detail="Document not found.")
-    file_path = Path(row["file_path"]).resolve()
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="PDF file not found on disk.")
-    if file_path.suffix.lower() != ".pdf":
+    if Path(str(row["file_name"])).suffix.lower() != ".pdf":
         raise HTTPException(status_code=400, detail="Document is not a PDF.")
-    return FileResponse(
-        path=file_path, filename=row["file_name"], media_type="application/pdf"
-    )
+    if settings.is_cloud and storage:
+        return RedirectResponse(storage.create_signed_url(str(row["file_path"]), 300))
+    path = Path(str(row["file_path"])).resolve()
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="PDF file not found on disk.")
+    return FileResponse(path=path, filename=str(row["file_name"]), media_type="application/pdf")
 
 
 @app.get("/docs/{doc_id}/page/{page_number}/text", response_model=PageTextResponse)
-def get_page_text(doc_id: str, page_number: int) -> PageTextResponse:
+def get_page_text(
+    doc_id: str,
+    page_number: int,
+    _: UserContext = Depends(current_user),
+) -> PageTextResponse:
     row = db.fetchone(
-        """
-        SELECT text
-        FROM pages
-        WHERE doc_id = ? AND page_number = ?
-        """,
+        "SELECT text FROM pages WHERE doc_id = ? AND page_number = ?",
         [doc_id, page_number],
     )
     if row is None:
         raise HTTPException(status_code=404, detail="Page not found.")
-    return PageTextResponse(doc_id=doc_id, page_number=page_number, text=row["text"])
+    return PageTextResponse(doc_id=doc_id, page_number=page_number, text=str(row["text"]))
 
 
 @app.get("/highlights/{source_id}", response_model=HighlightResponse)
-def get_highlight(source_id: str, snippet: str | None = None) -> HighlightResponse:
-    highlight = highlight_service.get_highlight(source_id, preferred_snippet=snippet)
-    if highlight is None:
+def get_highlight(
+    source_id: str,
+    snippet: str | None = None,
+    _: UserContext = Depends(current_user),
+) -> HighlightResponse:
+    result = highlight_service.get_highlight(source_id, preferred_snippet=snippet)
+    if result is None:
         raise HTTPException(status_code=404, detail="Source not found.")
-    return HighlightResponse(**highlight)
+    return HighlightResponse(**result)
 
 
 frontend_dist_dir = Path(__file__).resolve().parents[1] / "frontend" / "dist"
@@ -453,10 +584,7 @@ frontend_index_file = frontend_dist_dir / "index.html"
 def frontend_root():
     if frontend_index_file.exists():
         return FileResponse(str(frontend_index_file))
-    return {
-        "status": "ok",
-        "message": "Frontend build not found. Run launcher.py to build the UI.",
-    }
+    return {"status": "ok", "message": "Frontend build not found."}
 
 
 app.mount(

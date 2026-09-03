@@ -49,10 +49,13 @@ class ChatService:
         self.validator = validator
 
     def answer(
-        self, question: str, conversation_id: str | None = None
+        self,
+        question: str,
+        conversation_id: str | None = None,
+        user_id: str = "local",
     ) -> dict[str, Any]:
         conv_id = conversation_id or f"conv_{uuid.uuid4().hex}"
-        self._ensure_conversation(conv_id, initial_question=question)
+        self._ensure_conversation(conv_id, user_id, initial_question=question)
         self._add_message(conv_id, "user", {"question": question})
 
         conversation_history = self._load_conversation_history(
@@ -81,7 +84,6 @@ class ChatService:
             focus_terms=focus_terms,
         )
         llm_evidences = evidences[:4]
-        llm_evidences_retry = evidences[:2]
 
         if not evidences:
             all_references = self._apply_final_reference_validation(
@@ -124,24 +126,6 @@ class ChatService:
                 validated_retry = self.validator.validate(llm_retry, llm_evidences)
                 if not validated_retry.get("not_found"):
                     validated = validated_retry
-            if (
-                validated.get("not_found")
-                and self._is_generative_request(question)
-                and llm_evidences_retry
-            ):
-                llm_retry_compact = self.llm_service.generate_answer(
-                    question,
-                    llm_evidences_retry,
-                    focus_terms=focus_terms,
-                    coverage_request=coverage_request,
-                    retry_mode=True,
-                    conversation_history=conversation_history,
-                )
-                validated_retry_compact = self.validator.validate(
-                    llm_retry_compact, llm_evidences_retry
-                )
-                if not validated_retry_compact.get("not_found"):
-                    validated = validated_retry_compact
         except Exception as exc:
             llm_error = str(exc)
             logger.warning(
@@ -204,10 +188,13 @@ class ChatService:
         return response_payload
 
     def answer_stream(
-        self, question: str, conversation_id: str | None = None
+        self,
+        question: str,
+        conversation_id: str | None = None,
+        user_id: str = "local",
     ) -> Generator[str, None, None]:
         conv_id = conversation_id or f"conv_{uuid.uuid4().hex}"
-        self._ensure_conversation(conv_id, initial_question=question)
+        self._ensure_conversation(conv_id, user_id, initial_question=question)
         self._add_message(conv_id, "user", {"question": question})
 
         conversation_history = self._load_conversation_history(
@@ -515,21 +502,26 @@ class ChatService:
         return filtered or references
 
     def _ensure_conversation(
-        self, conversation_id: str, initial_question: str | None = None
+        self,
+        conversation_id: str,
+        user_id: str,
+        initial_question: str | None = None,
     ) -> None:
         row = self.db.fetchone(
-            "SELECT id, title FROM conversations WHERE id = ?", [conversation_id]
+            "SELECT id, title, user_id FROM conversations WHERE id = ?", [conversation_id]
         )
         if row is None:
             title = self._title_from_question(initial_question)
             self.db.execute(
                 """
-                INSERT INTO conversations(id, title, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
+                INSERT INTO conversations(id, user_id, title, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
                 """,
-                [conversation_id, title],
+                [conversation_id, user_id, title],
             )
             return
+        if str(row["user_id"]) != user_id:
+            raise PermissionError("Conversation does not belong to the authenticated user.")
         if initial_question:
             existing_title = str(row["title"] or "").strip()
             if not existing_title or existing_title.lower() in {
@@ -701,6 +693,27 @@ class ChatService:
     def _log_retrieval(
         self, conversation_id: str, question: str, retrieval: dict[str, Any]
     ) -> None:
+        if getattr(self.db, "is_cloud", False):
+            self.db.execute(
+                """
+                INSERT INTO retrieval_logs(
+                    id, conversation_id, question, searched_terms_json,
+                    selected_evidence_json, lexical_candidates,
+                    vector_candidates, final_chunks
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    f"ret_{uuid.uuid4().hex}",
+                    conversation_id,
+                    question,
+                    json.dumps(retrieval.get("searched_terms", []), ensure_ascii=False),
+                    json.dumps(retrieval.get("evidences", []), ensure_ascii=False),
+                    int(retrieval.get("lexical_candidates_count", 0)),
+                    int(retrieval.get("vector_candidates_count", 0)),
+                    int(retrieval.get("final_chunks_count", 0)),
+                ],
+            )
+            return
         self.db.execute(
             """
             INSERT INTO retrieval_logs(id, conversation_id, question, searched_terms_json, selected_evidence_json)

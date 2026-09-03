@@ -1,0 +1,7 @@
+project_id = "biblioAI-rag-local-offline"
+
+[auth]
+enable_signup = false
+
+[storage]
+file_size_limit = "50MiB"
