@@ -12,28 +12,19 @@ import type {
   IngestStatusResponse,
   UploadResponse
 } from "./types";
-
-function resolveApiBaseUrl(): string {
-  const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
-  if (configured) return configured.replace(/\/+$/, "");
-  if (typeof window !== "undefined") {
-    const { protocol, hostname, port } = window.location;
-    if (port === "5173") return `${protocol}//${hostname}:8000`;
-    return `${protocol}//${hostname}${port ? `:${port}` : ""}`;
-  }
-  return "http://127.0.0.1:8000";
-}
-
-const API_BASE_URL = resolveApiBaseUrl();
+import { expireSession, getValidAccessToken } from "./auth";
+import { API_BASE_URL } from "./apiBase";
 
 async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!(init?.body instanceof FormData)) headers.set("Content-Type", "application/json");
+  const token = await getValidAccessToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
   const response = await fetch(`${API_BASE_URL}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {})
-    },
-    ...init
+    ...init,
+    headers
   });
+  if (response.status === 401 && token) expireSession();
   if (!response.ok) {
     const text = await response.text();
     throw new Error(`HTTP ${response.status} - ${text || response.statusText}`);
@@ -88,13 +79,17 @@ export async function* postChatMessageStream(
   question: string
 ): AsyncGenerator<{ type: string; content?: string; response?: ChatResponse; message?: string }, void, unknown> {
   const url = `${API_BASE_URL}/chats/${encodeURIComponent(chatId)}/messages?stream=true`;
+  const token = await getValidAccessToken();
   const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
     },
     body: JSON.stringify({ question }),
   });
+
+  if (response.status === 401 && token) expireSession();
 
   if (!response.ok) {
     const text = await response.text();
@@ -191,7 +186,7 @@ export function uploadDocument(
     formData.append("file", file);
 
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE_URL}/upload`);
+    let requestHadToken = false;
 
     xhr.upload.onprogress = (event) => {
       if (!onProgress) return;
@@ -205,6 +200,7 @@ export function uploadDocument(
 
     xhr.onload = () => {
       const body = xhr.responseText || "";
+      if (xhr.status === 401 && requestHadToken) expireSession();
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(body) as UploadResponse);
@@ -227,7 +223,16 @@ export function uploadDocument(
 
     xhr.onerror = () => reject(new Error("Falha de rede durante upload."));
     xhr.onabort = () => reject(new Error("Upload cancelado."));
-    xhr.send(formData);
+    getValidAccessToken()
+      .then((token) => {
+        xhr.open("POST", `${API_BASE_URL}/upload`);
+        if (token) {
+          requestHadToken = true;
+          xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        }
+        xhr.send(formData);
+      })
+      .catch(() => reject(new Error("Nao foi possivel validar a sessao.")));
   });
 }
 

@@ -6,6 +6,7 @@ import {
   type PDFDocumentProxy
 } from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { getValidAccessToken } from "../auth";
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -98,7 +99,11 @@ export default function PDFPageViewer({
       setLoading(true);
       setLoadError(null);
       try {
-        const loadingTask = getDocument(pdfUrl);
+        const token = await getValidAccessToken();
+        const loadingTask = getDocument({
+          url: pdfUrl,
+          httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined
+        });
         const doc = await loadingTask.promise;
         if (cancelled) return;
         setPdfDoc(doc);

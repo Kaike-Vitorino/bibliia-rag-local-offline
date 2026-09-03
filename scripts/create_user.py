@@ -54,8 +54,9 @@ def main() -> None:
         raise SystemExit("SUPABASE_URL is required.")
     email = f"{username}@biblioai.local"
     password = secrets.token_urlsafe(24) if args.generate else getpass.getpass("Password: ")
-    if len(password) < 10:
-        raise SystemExit("Password must contain at least 10 characters.")
+    minimum_length = int(os.environ.get("AUTH_PASSWORD_MIN_LENGTH", "7"))
+    if len(password) < minimum_length:
+        raise SystemExit(f"Password must contain at least {minimum_length} characters.")
 
     payload = {
         "email": email,
