@@ -409,42 +409,52 @@ export default function App() {
     }
   }
 
-  async function openSource(source: SourceLike, orderedSources: SourceLike[] = [source]) {
+  function openSource(source: SourceLike, orderedSources: SourceLike[] = [source]) {
     setViewerError(null);
-    try {
-      const uniqueOrderedSources = orderedSources.filter(
-        (item, index, arr) => arr.findIndex((candidate) => candidate.source_id === item.source_id) === index
-      );
-      const selections = await Promise.all(
-        uniqueOrderedSources.map(async (item) => {
-          const sourceQuote = "quote" in item ? item.quote : "";
-          const details = await getHighlight(item.source_id, sourceQuote);
-          const first = details.highlights[0];
-          const page = first?.page_number ?? item.page_start ?? details.page_start;
-          const snippet = first?.snippet ?? sourceQuote ?? "";
-          const fileName = item.file_name ?? details.doc_id;
-          const selection: SourceSelection = {
-            sourceId: item.source_id,
-            docId: details.doc_id,
-            fileName,
-            pageNumber: page,
-            snippet,
-            isPdf: fileName.toLowerCase().endsWith(".pdf"),
+    const uniqueOrderedSources = [...orderedSources, source].filter(
+      (item, index, arr) => arr.findIndex((candidate) => candidate.source_id === item.source_id) === index
+    );
+    const selections: SourceSelection[] = uniqueOrderedSources.map((item) => {
+      const sourceQuote = "quote" in item ? item.quote : "";
+      const fileName = item.file_name || item.doc_id;
+      return {
+        sourceId: item.source_id,
+        docId: item.doc_id,
+        fileName,
+        pageNumber: Math.max(1, item.page_start || 1),
+        snippet: sourceQuote,
+        isPdf: fileName.toLowerCase().endsWith(".pdf"),
+        method: "citation",
+        highlightQuery: "highlight_query" in item ? item.highlight_query : undefined,
+      };
+    });
+    const nextIndex = Math.max(0, selections.findIndex((item) => item.sourceId === source.source_id));
+    setViewerSources(selections);
+    setViewerIndex(nextIndex);
+    setMobileViewerOpen(true);
+
+    // A fonte abre com os dados da propria citacao. O endpoint de highlight
+    // refina apenas o item clicado em segundo plano, sem bloquear o viewer.
+    const sourceQuote = "quote" in source ? source.quote : "";
+    void getHighlight(source.source_id, sourceQuote)
+      .then((details) => {
+        const first = details.highlights[0];
+        setViewerSources((current) => current.map((item) => {
+          if (item.sourceId !== source.source_id) return item;
+          return {
+            ...item,
+            docId: details.doc_id || item.docId,
+            pageNumber: first?.page_number ?? details.page_start ?? item.pageNumber,
+            snippet: first?.snippet || item.snippet,
             start: first?.start,
             end: first?.end,
-            method: details.method,
-            highlightQuery: "highlight_query" in item ? item.highlight_query : undefined,
+            method: details.method || item.method,
           };
-          return selection;
-        })
-      );
-      const nextIndex = Math.max(0, selections.findIndex((item) => item.sourceId === source.source_id));
-      setViewerSources(selections);
-      setViewerIndex(nextIndex);
-      setMobileViewerOpen(true);
-    } catch (error) {
-      setViewerError(error instanceof Error ? error.message : "Falha ao abrir fonte.");
-    }
+        }));
+      })
+      .catch(() => {
+        // A citacao ja contem documento, pagina e trecho suficientes para leitura.
+      });
   }
 
   function renderViewerPanel() {

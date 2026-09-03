@@ -1,0 +1,10 @@
+/* O backdrop pertence apenas ao viewer modal. Em desktop o viewer e uma coluna. */
+.viewer-backdrop {
+  display: none;
+}
+
+@media (max-width: 1100px) {
+  .viewer-backdrop {
+    display: block;
+  }
+}
