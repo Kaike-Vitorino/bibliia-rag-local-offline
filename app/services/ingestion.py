@@ -304,13 +304,9 @@ class IngestionService:
         }
 
     def _run_local_ingest(self, job_id: str, docs_path: Path) -> None:
-        if not self._ingest_lock.acquire(blocking=False):
-            self.db.upsert_ingest_job(
-                job_id, "failed", str(docs_path), _initial_progress(),
-                ["Another ingestion job is already running."],
-                _utc_now_iso(), _utc_now_iso(),
-            )
-            return
+        # Each upload needs a scan after its file has been published. Queue behind
+        # the current scan; reusing that scan can silently miss newly added files.
+        self._ingest_lock.acquire()
         started_at = _utc_now_iso()
         errors: list[str] = []
         progress = _initial_progress()

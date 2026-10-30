@@ -81,6 +81,39 @@ class SupabaseStorage:
             return signed
         return f"{self.base_url}{signed if signed.startswith('/') else '/' + signed}"
 
+    def create_signed_upload_url(self, object_path: str) -> str:
+        target = quote(object_path.strip("/"), safe="/")
+        response = requests.post(
+            f"{self.base_url}/object/upload/sign/{self.bucket}/{target}",
+            headers={**self._headers, "Content-Type": "application/json"},
+            json={},
+            timeout=30,
+        )
+        response.raise_for_status()
+        signed = str(response.json().get("url") or "")
+        if not signed:
+            raise RuntimeError("Supabase Storage did not return an upload URL.")
+        return signed if signed.startswith("https://") else f"{self.base_url}{signed}"
+
+    def inspect_object(self, object_path: str) -> tuple[int, str, bytes]:
+        """Validate direct uploads without downloading the complete document."""
+        target = quote(object_path.strip("/"), safe="/")
+        url = f"{self.base_url}/object/authenticated/{self.bucket}/{target}"
+        headers = {**self._headers, "Accept-Encoding": "identity"}
+        response = requests.head(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        size = int(response.headers.get("Content-Length", "0"))
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0]
+        with requests.get(
+            url,
+            headers={**headers, "Range": "bytes=0-4095"},
+            stream=True,
+            timeout=30,
+        ) as sample_response:
+            sample_response.raise_for_status()
+            sample = next(sample_response.iter_content(4096), b"")
+        return size, content_type, sample
+
     def remove(self, object_path: str) -> None:
         response = requests.delete(
             f"{self.base_url}/object/{self.bucket}",

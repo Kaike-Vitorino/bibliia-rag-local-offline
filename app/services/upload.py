@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from app.config import Settings
 from app.services.ingestion import IngestionService
@@ -56,19 +57,24 @@ class UploadService:
         original_name = upload_file.filename or "arquivo"
         sanitized_name = self._sanitize_filename(original_name)
         extension = Path(sanitized_name).suffix.lower()
-        if extension not in ALLOWED_EXTENSIONS:
-            raise UploadValidationError("Tipo nao suportado. Envie apenas .pdf, .txt ou .md.", status_code=415)
-
-        self._validate_mime(upload_file, extension)
+        try:
+            if extension not in ALLOWED_EXTENSIONS:
+                raise UploadValidationError("Tipo nao suportado. Envie apenas .pdf, .txt ou .md.", status_code=415)
+            self._validate_mime(upload_file, extension)
+        except UploadValidationError:
+            await upload_file.close()
+            raise
         docs_dir = self.settings.docs_dir.resolve()
         docs_dir.mkdir(parents=True, exist_ok=True)
-        target_path = self._resolve_unique_path(docs_dir, sanitized_name)
+        # The scanner ignores .upload files until validation and publication are
+        # complete. Unique staging paths also prevent concurrent overwrites.
+        target_path = docs_dir / f".{uuid.uuid4().hex}.upload"
 
         total_size = 0
         sample = b""
         chunk_size = 1024 * 1024
         try:
-            with target_path.open("wb") as handle:
+            with target_path.open("xb") as handle:
                 while True:
                     chunk = await upload_file.read(chunk_size)
                     if not chunk:
@@ -116,7 +122,8 @@ class UploadService:
                 )
             object_path = f"documents/{uuid.uuid4().hex}/{sanitized_name}"
             try:
-                self.storage.upload_path(
+                await run_in_threadpool(
+                    self.storage.upload_path,
                     target_path,
                     object_path,
                     content_type=upload_file.content_type,
@@ -128,15 +135,27 @@ class UploadService:
                 ) from exc
             finally:
                 target_path.unlink(missing_ok=True)
-            job_id = self.ingestion_service.start_storage_ingest(
+            job_id = await run_in_threadpool(
+                self.ingestion_service.start_storage_ingest,
                 object_path, sanitized_name, requested_by=user_id
             )
             started_new_job = True
             docs_label = f"{self.settings.supabase_storage_bucket}/documents"
         else:
-            job_id, started_new_job = self.ingestion_service.start_ingest_if_idle(
-                str(docs_dir)
-            )
+            try:
+                while True:
+                    published_path = self._resolve_unique_path(docs_dir, sanitized_name)
+                    try:
+                        # Atomic no-clobber publication on the same filesystem.
+                        os.link(target_path, published_path)
+                        break
+                    except FileExistsError:
+                        continue
+                sanitized_name = published_path.name
+            finally:
+                target_path.unlink(missing_ok=True)
+            job_id = await run_in_threadpool(self.ingestion_service.start_ingest, str(docs_dir))
+            started_new_job = True
             docs_label = self._docs_dir_label(docs_dir)
         return UploadResult(
             saved_as=sanitized_name,
