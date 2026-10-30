@@ -43,3 +43,7 @@ Thumbs.db
 
 .vercel
 .env*
+
+# Local knowledge graph and browser inspection artifacts
+graphify-out/
+output/playwright/
