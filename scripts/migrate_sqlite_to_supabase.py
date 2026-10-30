@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -33,11 +33,47 @@ def _existing_file(row: sqlite3.Row, docs_dir: Path) -> Path:
 
 
 def _backup(source: Path) -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     target = Path("backups") / f"rag-{stamp}.db"
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
+    # Copy through SQLite so committed WAL pages are included in one snapshot.
+    with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as local:
+        with closing(sqlite3.connect(target)) as backup:
+            local.backup(backup)
     return target
+
+
+def _migrate_messages(local: sqlite3.Connection, cloud: Any) -> None:
+    previous_by_conversation: dict[str, datetime] = {}
+    messages = []
+    for row in local.execute(
+        "SELECT id, conversation_id, role, content_json, created_at FROM messages ORDER BY rowid"
+    ):
+        created_at = datetime.fromisoformat(str(row["created_at"]))
+        if created_at.tzinfo is None:
+            # SQLite CURRENT_TIMESTAMP is UTC but does not include an offset.
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        created_at = created_at.astimezone(timezone.utc)
+        conversation_id = str(row["conversation_id"])
+        previous = previous_by_conversation.get(conversation_id)
+        if previous is not None and created_at <= previous:
+            # Preserve SQLite insertion order when PostgreSQL sorts timestamps.
+            # Only ties/clock regressions need the smallest possible adjustment.
+            created_at = previous + timedelta(microseconds=1)
+        previous_by_conversation[conversation_id] = created_at
+        messages.append((
+            row["id"], row["conversation_id"], row["role"], row["content_json"],
+            created_at.isoformat(timespec="microseconds"),
+        ))
+    for batch in _batches(messages):
+        cloud.executemany(
+            """
+            INSERT INTO messages(id, conversation_id, role, content_json, created_at)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                content_json=excluded.content_json, created_at=excluded.created_at
+            """,
+            batch,
+        )
 
 
 def main() -> None:
@@ -52,7 +88,9 @@ def main() -> None:
     if not source.exists():
         raise SystemExit(f"SQLite not found: {source}")
 
-    local = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    backup = _backup(source) if args.execute else None
+    snapshot = backup.resolve() if backup else source
+    local = sqlite3.connect(f"{snapshot.as_uri()}?mode=ro", uri=True)
     local.row_factory = sqlite3.Row
     counts = {
         table: int(local.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
@@ -60,10 +98,10 @@ def main() -> None:
     }
     print(f"Source counts: {counts}")
     if not args.execute:
+        local.close()
         print("Dry run complete. Add --execute to migrate.")
         return
 
-    backup = _backup(source)
     settings = Settings.from_env()
     cloud = PostgresDatabase(settings.database_url, embedding_dimensions=2048)
     storage = SupabaseStorage(settings)
@@ -125,15 +163,7 @@ def main() -> None:
         """,
         [(row["id"], args.user_id, row["title"], row["created_at"], row["updated_at"]) for row in conversations],
     )
-    messages = list(local.execute("SELECT id, conversation_id, role, content_json, created_at FROM messages"))
-    for batch in _batches(messages):
-        cloud.executemany(
-            """
-            INSERT INTO messages(id, conversation_id, role, content_json, created_at)
-            VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json
-            """,
-            [tuple(row[name] for name in ("id", "conversation_id", "role", "content_json", "created_at")) for row in batch],
-        )
+    _migrate_messages(local, cloud)
     logs = list(local.execute("SELECT id, conversation_id, question, searched_terms_json, selected_evidence_json, created_at FROM retrieval_logs"))
     conversation_ids = {str(row["id"]) for row in conversations}
     cloud.executemany(
