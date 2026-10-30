@@ -221,8 +221,12 @@ class PostgresDatabase:
         profile: EmbeddingProfile,
         rows: list[tuple[str, np.ndarray]],
     ) -> None:
-        self.clear_embeddings_for_doc(doc_id)
-        self.upsert_embeddings(profile, rows)
+        with self.transaction() as cursor:
+            cursor.execute(
+                "DELETE FROM embeddings WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id = ?)",
+                [doc_id],
+            )
+            self._upsert_embeddings(cursor, profile, rows)
 
     def clear_embeddings_for_doc(self, doc_id: str) -> None:
         self.execute(
@@ -238,6 +242,13 @@ class PostgresDatabase:
         if not rows:
             return
         with self.transaction() as cursor:
+            self._upsert_embeddings(cursor, profile, rows)
+
+    def _upsert_embeddings(
+        self, cursor: _CursorAdapter, profile: EmbeddingProfile,
+        rows: list[tuple[str, np.ndarray]],
+    ) -> None:
+        if rows:
             cursor.executemany(
                 """
                 INSERT INTO embeddings(chunk_id, profile_id, dim, vector)
@@ -302,6 +313,34 @@ class PostgresDatabase:
             [query_text, top_n],
         )
 
+    def lexical_search_focused(
+        self, anchor: str, companion_query: str, top_n: int
+    ) -> list[dict[str, Any]]:
+        """Find chunks containing the rare anchor and one semantic companion."""
+        return self.fetchall(
+            """
+            WITH query AS (
+                SELECT
+                    plainto_tsquery('simple', ?) AS anchor,
+                    websearch_to_tsquery('simple', ?) AS companion
+            )
+            SELECT
+                c.chunk_id, c.doc_id, c.page_start, c.page_end, c.text,
+                c.offsets_json, d.file_name, d.file_path,
+                ts_rank_cd(c.search_vector, query.anchor)
+                  + ts_rank_cd(c.search_vector, query.companion) AS lexical_rank
+            FROM chunks c
+            JOIN docs d ON d.id = c.doc_id
+            CROSS JOIN query
+            WHERE c.search_vector @@ query.anchor
+              AND c.search_vector @@ query.companion
+              AND d.is_enabled = true
+            ORDER BY lexical_rank DESC
+            LIMIT ?
+            """,
+            [anchor, companion_query, top_n],
+        )
+
     def term_doc_freq(self, term: str) -> int:
         row = self.fetchone(
             """
@@ -317,6 +356,12 @@ class PostgresDatabase:
         self, user_id: str, action: str, *, per_minute: int | None, per_day: int
     ) -> tuple[bool, str | None]:
         with self.transaction() as cursor:
+            # Serialize check+insert across serverless instances for this user
+            # and action; transaction-scoped locks work with Supavisor pooling.
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))",
+                [user_id, action],
+            )
             cursor.execute(
                 "DELETE FROM rate_limit_events WHERE created_at < now() - interval '2 days'"
             )

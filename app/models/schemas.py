@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +28,9 @@ class IngestStatusResponse(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1)
     conversation_id: str | None = None
+    mode: Literal["search", "chat"] = "search"
+    generation_id: str | None = Field(default=None, min_length=1, max_length=100)
+    message_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class ChatCreateRequest(BaseModel):
@@ -107,3 +110,20 @@ class UploadResponse(BaseModel):
     docs_dir: str
     triggered_ingest: bool
     job_id: str | None = None
+
+
+class DirectUploadRequest(BaseModel):
+    file_name: str = Field(min_length=1, max_length=255)
+    content_type: str = Field(default="", max_length=200)
+    size_bytes: int = Field(gt=0)
+
+
+class DirectUploadCompleteRequest(BaseModel):
+    upload_token: str = Field(min_length=1, max_length=4096)
+
+
+class DirectUploadResponse(BaseModel):
+    upload_url: str
+    upload_token: str
+    method: Literal["PUT"] = "PUT"
+    headers: dict[str, str]
