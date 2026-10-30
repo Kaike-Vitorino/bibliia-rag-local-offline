@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Iterator, Protocol
+
+if TYPE_CHECKING:
+    from app.services.cancellation import CancellationToken
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,7 @@ class LLMProvider(Protocol):
         max_context_tokens: int,
         json_mode: bool = False,
         model: str | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> LLMResult: ...
 
     def stream(
@@ -37,6 +41,7 @@ class LLMProvider(Protocol):
         max_context_tokens: int,
         json_mode: bool = False,
         model: str | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> Iterator[str]: ...
 
     def health(self) -> dict[str, Any]: ...

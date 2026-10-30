@@ -7,6 +7,7 @@ import numpy as np
 import requests
 
 from app.providers.embeddings.base import EmbeddingProfile, validate_matrix
+from app.services.cancellation import CancellationToken
 
 logger = logging.getLogger(__name__)
 
@@ -61,26 +62,59 @@ class OpenRouterEmbeddingProvider:
     def is_paid_profile(self) -> bool:
         return self.model == self.paid_fallback_model and ":free" not in self.model
 
-    def _embed(self, texts: list[str], input_type: str) -> np.ndarray:
+    def _embed(
+        self,
+        texts: list[str],
+        input_type: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
         if not self.api_key:
             raise RuntimeError("OPENROUTER_API_KEY is required for cloud embeddings.")
         if self.is_paid_profile and self.estimated_paid_spend_usd >= self.paid_budget_usd:
             raise PaidEmbeddingBudgetExceeded(
                 "The configured paid embedding budget has been reached."
             )
-        response = requests.post(
-            f"{self.base_url}/embeddings",
-            headers=self._headers,
-            json={
-                "model": self.model,
-                "input": texts,
-                "dimensions": self.profile.dimensions,
-                "input_type": input_type,
-            },
-            timeout=120,
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
+        session = requests.Session()
+        unregister_session = (
+            cancellation_token.add_callback(session.close)
+            if cancellation_token is not None
+            else lambda: None
         )
-        response.raise_for_status()
-        body = response.json()
+        try:
+            request_post = (
+                session.post if cancellation_token is not None else requests.post
+            )
+            response = request_post(
+                f"{self.base_url}/embeddings",
+                headers=self._headers,
+                json={
+                    "model": self.model,
+                    "input": texts,
+                    "dimensions": self.profile.dimensions,
+                    "input_type": input_type,
+                },
+                stream=True,
+                timeout=120,
+            )
+            close_response = getattr(response, "close", lambda: None)
+            unregister_response = (
+                cancellation_token.add_callback(close_response)
+                if cancellation_token is not None
+                else lambda: None
+            )
+            try:
+                response.raise_for_status()
+                body = response.json()
+            finally:
+                unregister_response()
+                close_response()
+        finally:
+            unregister_session()
+            session.close()
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         data = sorted(body.get("data") or [], key=lambda item: int(item.get("index", 0)))
         matrix = validate_matrix(
             np.asarray([item.get("embedding") for item in data], dtype=np.float32),
@@ -107,11 +141,25 @@ class OpenRouterEmbeddingProvider:
         )
         return matrix
 
-    def embed_documents(self, texts: list[str]) -> np.ndarray:
-        return self._embed(texts, self.profile.document_instruction or "passage")
+    def embed_documents(
+        self,
+        texts: list[str],
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        return self._embed(
+            texts,
+            self.profile.document_instruction or "passage",
+            cancellation_token,
+        )
 
-    def embed_query(self, text: str) -> np.ndarray:
-        return self._embed([text], self.profile.query_instruction or "query")[0]
+    def embed_query(
+        self,
+        text: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        return self._embed(
+            [text], self.profile.query_instruction or "query", cancellation_token
+        )[0]
 
     def health(self) -> dict[str, object]:
         try:

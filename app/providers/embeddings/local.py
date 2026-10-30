@@ -8,6 +8,7 @@ import numpy as np
 import requests
 
 from app.providers.embeddings.base import EmbeddingProfile, validate_matrix
+from app.services.cancellation import CancellationToken
 
 logger = logging.getLogger(__name__)
 
@@ -24,41 +25,95 @@ class OllamaEmbeddingProvider:
             dimensions=dimensions,
         )
 
-    def embed_documents(self, texts: list[str]) -> np.ndarray:
-        response = requests.post(
-            f"{self.base_url}/api/embed",
-            json={"model": self.model, "input": texts},
-            timeout=90,
+    def embed_documents(
+        self,
+        texts: list[str],
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
+        session = requests.Session()
+        unregister_session = (
+            cancellation_token.add_callback(session.close)
+            if cancellation_token is not None
+            else lambda: None
         )
-        if response.ok:
-            embeddings = response.json().get("embeddings")
-            if isinstance(embeddings, list) and embeddings:
-                return validate_matrix(
-                    np.asarray(embeddings, dtype=np.float32),
-                    len(texts),
-                    self.profile.dimensions,
-                )
-
-        vectors: list[list[float]] = []
-        for text in texts:
-            fallback = requests.post(
-                f"{self.base_url}/api/embeddings",
-                json={"model": self.model, "prompt": text},
+        try:
+            request_post = (
+                session.post if cancellation_token is not None else requests.post
+            )
+            response = request_post(
+                f"{self.base_url}/api/embed",
+                json={"model": self.model, "input": texts},
+                stream=True,
                 timeout=90,
             )
-            fallback.raise_for_status()
-            vector = fallback.json().get("embedding")
-            if not isinstance(vector, list) or not vector:
-                raise RuntimeError("Ollama returned an empty embedding.")
-            vectors.append(vector)
-        return validate_matrix(
-            np.asarray(vectors, dtype=np.float32),
-            len(texts),
-            self.profile.dimensions,
-        )
+            close_response = getattr(response, "close", lambda: None)
+            unregister_response = (
+                cancellation_token.add_callback(close_response)
+                if cancellation_token is not None
+                else lambda: None
+            )
+            try:
+                if response.ok:
+                    embeddings = response.json().get("embeddings")
+                    if isinstance(embeddings, list) and embeddings:
+                        if cancellation_token is not None:
+                            cancellation_token.raise_if_cancelled()
+                        return validate_matrix(
+                            np.asarray(embeddings, dtype=np.float32),
+                            len(texts),
+                            self.profile.dimensions,
+                        )
+            finally:
+                unregister_response()
+                close_response()
 
-    def embed_query(self, text: str) -> np.ndarray:
-        return self.embed_documents([text])[0]
+            vectors: list[list[float]] = []
+            for text in texts:
+                if cancellation_token is not None:
+                    cancellation_token.raise_if_cancelled()
+                request_post = (
+                    session.post if cancellation_token is not None else requests.post
+                )
+                fallback = request_post(
+                    f"{self.base_url}/api/embeddings",
+                    json={"model": self.model, "prompt": text},
+                    stream=True,
+                    timeout=90,
+                )
+                close_fallback = getattr(fallback, "close", lambda: None)
+                unregister_fallback = (
+                    cancellation_token.add_callback(close_fallback)
+                    if cancellation_token is not None
+                    else lambda: None
+                )
+                try:
+                    fallback.raise_for_status()
+                    vector = fallback.json().get("embedding")
+                finally:
+                    unregister_fallback()
+                    close_fallback()
+                if not isinstance(vector, list) or not vector:
+                    raise RuntimeError("Ollama returned an empty embedding.")
+                vectors.append(vector)
+            if cancellation_token is not None:
+                cancellation_token.raise_if_cancelled()
+            return validate_matrix(
+                np.asarray(vectors, dtype=np.float32),
+                len(texts),
+                self.profile.dimensions,
+            )
+        finally:
+            unregister_session()
+            session.close()
+
+    def embed_query(
+        self,
+        text: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        return self.embed_documents([text], cancellation_token)[0]
 
     def health(self) -> dict[str, object]:
         try:
@@ -91,14 +146,26 @@ class SentenceTransformersEmbeddingProvider:
             self._instance = SentenceTransformer(self.model)
         return self._instance
 
-    def embed_documents(self, texts: list[str]) -> np.ndarray:
+    def embed_documents(
+        self,
+        texts: list[str],
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         matrix = self._load().encode(
             texts, normalize_embeddings=False, show_progress_bar=False
         )
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         return validate_matrix(matrix, len(texts), self.profile.dimensions)
 
-    def embed_query(self, text: str) -> np.ndarray:
-        return self.embed_documents([text])[0]
+    def embed_query(
+        self,
+        text: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        return self.embed_documents([text], cancellation_token)[0]
 
     def health(self) -> dict[str, object]:
         return {"provider": self.name, "ok": True, "model": self.model}
@@ -127,10 +194,22 @@ class HashEmbeddingProvider:
             vector /= norm
         return vector
 
-    def embed_documents(self, texts: list[str]) -> np.ndarray:
+    def embed_documents(
+        self,
+        texts: list[str],
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         return np.vstack([self._vector(text) for text in texts]).astype(np.float32)
 
-    def embed_query(self, text: str) -> np.ndarray:
+    def embed_query(
+        self,
+        text: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         return self._vector(text)
 
     def health(self) -> dict[str, object]:

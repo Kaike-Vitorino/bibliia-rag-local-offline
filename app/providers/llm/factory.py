@@ -19,6 +19,8 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
             priority=settings.zen_model_priority,
             catalog_ttl_seconds=settings.zen_catalog_ttl_seconds,
             free_only=settings.llm_free_only,
+            timeout=settings.llm_timeout_seconds,
+            max_fallback_models=settings.llm_max_fallback_models,
         )
     raise RuntimeError(
         f"Unsupported LLM_PROVIDER '{settings.llm_provider}'. Use ollama or zen."

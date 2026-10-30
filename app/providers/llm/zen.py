@@ -10,6 +10,7 @@ from typing import Any, Iterator
 import requests
 
 from app.providers.llm.base import LLMResult
+from app.services.cancellation import CancellationToken
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ class ZenLLMProvider:
         priority: list[str],
         catalog_ttl_seconds: int = 3600,
         timeout: int = 120,
+        max_fallback_models: int = 4,
         free_only: bool = True,
     ):
         if not free_only:
@@ -148,6 +150,7 @@ class ZenLLMProvider:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.max_fallback_models = max(1, max_fallback_models)
         self.registry = ZenModelRegistry(
             base_url=self.base_url,
             api_key=api_key,
@@ -222,15 +225,44 @@ class ZenLLMProvider:
         max_context_tokens: int,
         json_mode: bool = False,
         model: str | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> LLMResult:
+        # Requests initiated by the chat UI always carry a cancellation token.
+        # Collect a streamed provider response so response.close() can interrupt
+        # generation immediately instead of waiting for a non-streaming body.
+        if cancellation_token is not None:
+            text = "".join(
+                self.stream(
+                    system=system,
+                    prompt=prompt,
+                    temperature=temperature,
+                    max_context_tokens=max_context_tokens,
+                    json_mode=json_mode,
+                    model=model,
+                    cancellation_token=cancellation_token,
+                )
+            )
+            cancellation_token.raise_if_cancelled()
+            previous = self.last_result
+            result = LLMResult(
+                text=text,
+                model=previous.model if previous else (model or "unknown"),
+                provider=self.name,
+                usage=previous.usage if previous else {},
+                fallback_count=previous.fallback_count if previous else 0,
+            )
+            self.last_result = result
+            return result
         del max_context_tokens
-        candidates = self.registry.candidates(model)
+        candidates = self.registry.candidates(model)[: self.max_fallback_models]
         if not candidates:
             raise ZenUnavailableError(
                 "Os modelos gratuitos de IA estao temporariamente indisponiveis. Tente novamente em alguns minutos."
             )
         errors: list[str] = []
         for fallback_count, status in enumerate(candidates):
+            if cancellation_token is not None:
+                cancellation_token.raise_if_cancelled()
             url, payload = self._request_payload(
                 status,
                 system=system,
@@ -239,18 +271,44 @@ class ZenLLMProvider:
                 json_mode=json_mode,
                 stream=False,
             )
+            session = requests.Session()
+            unregister_session = (
+                cancellation_token.add_callback(session.close)
+                if cancellation_token is not None
+                else lambda: None
+            )
+            unregister_response = lambda: None
             try:
-                response = requests.post(
-                    url, headers=self._headers, json=payload, timeout=self.timeout
+                request_post = (
+                    session.post if cancellation_token is not None else requests.post
                 )
-                if response.status_code in {401, 403}:
-                    response.raise_for_status()
-                if response.status_code >= 400:
-                    message = f"HTTP {response.status_code}"
-                    self.registry.mark_unavailable(status.model_id, message)
-                    errors.append(f"{status.model_id}: {message}")
-                    continue
-                body = response.json()
+                response = request_post(
+                    url,
+                    headers=self._headers,
+                    json=payload,
+                    stream=True,
+                    timeout=self.timeout,
+                )
+                close_response = getattr(response, "close", lambda: None)
+                unregister_response = (
+                    cancellation_token.add_callback(close_response)
+                    if cancellation_token is not None
+                    else lambda: None
+                )
+                try:
+                    if response.status_code in {401, 403}:
+                        response.raise_for_status()
+                    if response.status_code >= 400:
+                        message = f"HTTP {response.status_code}"
+                        self.registry.mark_unavailable(status.model_id, message)
+                        errors.append(f"{status.model_id}: {message}")
+                        continue
+                    body = response.json()
+                finally:
+                    unregister_response()
+                    close_response()
+                if cancellation_token is not None:
+                    cancellation_token.raise_if_cancelled()
                 text = self._response_text(body, status.protocol)
                 if not text:
                     self.registry.mark_unavailable(status.model_id, "empty response")
@@ -266,10 +324,15 @@ class ZenLLMProvider:
                 self.last_result = result
                 return result
             except (requests.Timeout, requests.ConnectionError) as exc:
+                if cancellation_token is not None:
+                    cancellation_token.raise_if_cancelled()
                 reason = type(exc).__name__
                 self.registry.mark_unavailable(status.model_id, reason)
                 errors.append(f"{status.model_id}: {reason}")
                 continue
+            finally:
+                unregister_session()
+                session.close()
         logger.warning("All free Zen models failed: %s", "; ".join(errors))
         raise ZenUnavailableError(
             "Os modelos gratuitos de IA estao temporariamente indisponiveis. Tente novamente em alguns minutos."
@@ -284,10 +347,13 @@ class ZenLLMProvider:
         max_context_tokens: int,
         json_mode: bool = False,
         model: str | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> Iterator[str]:
         del max_context_tokens
-        candidates = self.registry.candidates(model)
+        candidates = self.registry.candidates(model)[: self.max_fallback_models]
         for fallback_count, status in enumerate(candidates):
+            if cancellation_token is not None:
+                cancellation_token.raise_if_cancelled()
             url, payload = self._request_payload(
                 status,
                 system=system,
@@ -297,14 +363,30 @@ class ZenLLMProvider:
                 stream=True,
             )
             yielded = False
+            session = requests.Session()
+            unregister_session = (
+                cancellation_token.add_callback(session.close)
+                if cancellation_token is not None
+                else lambda: None
+            )
+            unregister_response = lambda: None
             try:
-                with requests.post(
+                request_post = (
+                    session.post if cancellation_token is not None else requests.post
+                )
+                with request_post(
                     url,
                     headers=self._headers,
                     json=payload,
                     stream=True,
                     timeout=self.timeout,
                 ) as response:
+                    close_response = getattr(response, "close", lambda: None)
+                    unregister_response = (
+                        cancellation_token.add_callback(close_response)
+                        if cancellation_token is not None
+                        else lambda: None
+                    )
                     if response.status_code in {401, 403}:
                         response.raise_for_status()
                     if response.status_code >= 400:
@@ -313,6 +395,8 @@ class ZenLLMProvider:
                         )
                         continue
                     for line in response.iter_lines(decode_unicode=True):
+                        if cancellation_token is not None:
+                            cancellation_token.raise_if_cancelled()
                         if not line or not line.startswith("data:"):
                             continue
                         raw = line[5:].strip()
@@ -340,11 +424,17 @@ class ZenLLMProvider:
                         fallback_count=fallback_count,
                     )
                     return
-            except (requests.Timeout, requests.ConnectionError) as exc:
+            except requests.RequestException as exc:
+                if cancellation_token is not None:
+                    cancellation_token.raise_if_cancelled()
                 if yielded:
                     raise
                 self.registry.mark_unavailable(status.model_id, type(exc).__name__)
                 continue
+            finally:
+                unregister_response()
+                unregister_session()
+                session.close()
         raise ZenUnavailableError(
             "Os modelos gratuitos de IA estao temporariamente indisponiveis. Tente novamente em alguns minutos."
         )

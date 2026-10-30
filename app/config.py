@@ -57,6 +57,8 @@ class Settings:
     llm_free_only: bool
     llm_evidence_validation_enabled: bool
     llm_max_calls_per_question: int
+    llm_timeout_seconds: int
+    llm_max_fallback_models: int
     ollama_base_url: str
     opencode_zen_api_key: str
     zen_base_url: str
@@ -179,6 +181,19 @@ class Settings:
             llm_free_only=_env_bool("LLM_FREE_ONLY", True),
             llm_evidence_validation_enabled=_env_bool("LLM_EVIDENCE_VALIDATION_ENABLED", False),
             llm_max_calls_per_question=max(1, min(2, _env_int("LLM_MAX_CALLS_PER_QUESTION", 2))),
+            llm_timeout_seconds=max(
+                10,
+                _env_int("LLM_TIMEOUT_SECONDS", 25 if app_mode == "cloud" else 120),
+            ),
+            llm_max_fallback_models=max(
+                1,
+                min(
+                    4,
+                    _env_int(
+                        "LLM_MAX_FALLBACK_MODELS", 2 if app_mode == "cloud" else 4
+                    ),
+                ),
+            ),
             ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
             opencode_zen_api_key=os.getenv("OPENCODE_ZEN_API_KEY", "").strip(),
             zen_base_url=os.getenv("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1").rstrip("/"),

@@ -12,6 +12,7 @@ from app.providers.embeddings.base import (
     validate_matrix,
 )
 from app.services.cache import TTLCache
+from app.services.cancellation import CancellationToken
 
 
 class EmbeddingService:
@@ -35,12 +36,23 @@ class EmbeddingService:
     def model(self) -> str:
         return self.profile.model
 
-    def embed_query(self, text: str) -> np.ndarray:
+    def embed_query(
+        self, text: str, cancellation_token: CancellationToken | None = None
+    ) -> np.ndarray:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         cache_key = f"{self.profile.id}::q::{text.strip().lower()}"
         cached = self._query_cache.get(cache_key)
         if cached is not None:
             return cached
-        vector = np.asarray(self.provider.embed_query(text), dtype=np.float32)
+        raw_vector = (
+            self.provider.embed_query(text, cancellation_token)
+            if cancellation_token is not None
+            else self.provider.embed_query(text)
+        )
+        vector = np.asarray(raw_vector, dtype=np.float32)
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         if vector.ndim != 1 or vector.shape[0] != self.profile.dimensions:
             raise EmbeddingDimensionError(
                 f"Query embedding has shape {vector.shape}; profile requires {self.profile.dimensions} dimensions."
@@ -49,8 +61,13 @@ class EmbeddingService:
         return vector
 
     def embed_texts(
-        self, texts: list[str], expected_dim: int | None = None
+        self,
+        texts: list[str],
+        expected_dim: int | None = None,
+        cancellation_token: CancellationToken | None = None,
     ) -> np.ndarray:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         clean_texts = [text.strip() for text in texts]
         if not clean_texts:
             return np.zeros((0, self.profile.dimensions), dtype=np.float32)
@@ -58,8 +75,13 @@ class EmbeddingService:
             raise EmbeddingDimensionError(
                 f"Existing index uses {expected_dim} dimensions but active profile requires {self.profile.dimensions}. Reindex instead of coercing vectors."
             )
+        raw_matrix = (
+            self.provider.embed_documents(clean_texts, cancellation_token)
+            if cancellation_token is not None
+            else self.provider.embed_documents(clean_texts)
+        )
         return validate_matrix(
-            np.asarray(self.provider.embed_documents(clean_texts), dtype=np.float32),
+            np.asarray(raw_matrix, dtype=np.float32),
             len(clean_texts),
             self.profile.dimensions,
         )

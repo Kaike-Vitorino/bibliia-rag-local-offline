@@ -7,6 +7,8 @@ from typing import Any, Generator
 
 from app.config import Settings
 from app.providers.llm import LLMProvider, create_llm_provider
+from app.services.cancellation import CancellationToken, GenerationCancelled
+from app.services.text_utils import repair_mojibake_value
 
 logger = logging.getLogger(__name__)
 
@@ -20,12 +22,19 @@ Regras absolutas:
 4) Se nao houver evidencia suficiente, retorne not_found=true.
 5) Nao invente fatos nem fontes.
 6) Seja conciso e objetivo.
-7) Retorne JSON puro, sem markdown.
+7) O acervo e destinado prioritariamente a leitores espiritas. Explique o que as
+   obras afirmam e como seus trechos podem ser compreendidos dentro do proprio
+   pensamento espirita, sem usar a ciencia moderna como arbitro, salvo quando o
+   usuario pedir explicitamente uma analise cientifica ou comparativa.
+8) Diferencie com clareza texto literal, contexto da obra e interpretacao. Nao
+   transforme uma interpretacao em fato textual.
+9) Retorne JSON puro, sem markdown.
 """.strip()
 
 
 JSON_SCHEMA_HINT = {
     "not_found": "boolean",
+    "answer": "string",
     "synopsis": "string",
     "key_points": ["string"],
     "suggested_qa": [
@@ -91,6 +100,8 @@ class LLMService:
         coverage_request: bool = False,
         retry_mode: bool = False,
         conversation_history: list[dict[str, str]] | None = None,
+        response_mode: str = "search",
+        cancellation_token: CancellationToken | None = None,
     ) -> dict[str, Any]:
         prompt = self._build_user_prompt(
             question,
@@ -99,6 +110,7 @@ class LLMService:
             coverage_request=coverage_request,
             retry_mode=retry_mode,
             conversation_history=conversation_history or [],
+            response_mode=response_mode,
         )
         result = self.provider.generate(
             system=SYSTEM_PROMPT,
@@ -106,6 +118,7 @@ class LLMService:
             temperature=self.settings.temperature,
             max_context_tokens=min(self.settings.num_ctx, 4096),
             json_mode=True,
+            cancellation_token=cancellation_token,
         )
         parsed = self._parse_json(result.text)
         if parsed is None:
@@ -113,7 +126,7 @@ class LLMService:
                 "LLM returned non-JSON response. Returning fallback not_found."
             )
             return {"not_found": True}
-        return parsed
+        return repair_mojibake_value(parsed)
 
     def generate_stream(
         self,
@@ -123,6 +136,8 @@ class LLMService:
         coverage_request: bool = False,
         retry_mode: bool = False,
         conversation_history: list[dict[str, str]] | None = None,
+        response_mode: str = "search",
+        cancellation_token: CancellationToken | None = None,
     ) -> Generator[str, None, None]:
         prompt = self._build_user_prompt(
             question,
@@ -131,6 +146,7 @@ class LLMService:
             coverage_request=coverage_request,
             retry_mode=retry_mode,
             conversation_history=conversation_history or [],
+            response_mode=response_mode,
         )
         try:
             yield from self.provider.stream(
@@ -139,6 +155,7 @@ class LLMService:
                 temperature=self.settings.temperature,
                 max_context_tokens=min(self.settings.num_ctx, 4096),
                 json_mode=True,
+                cancellation_token=cancellation_token,
             )
         except Exception as e:
             logger.error("Streaming error: %s", e)
@@ -150,6 +167,7 @@ class LLMService:
         evidences: list[dict[str, Any]],
         focus_terms: list[str] | None = None,
         max_keep: int = 8,
+        cancellation_token: CancellationToken | None = None,
     ) -> list[str]:
         if not evidences:
             return []
@@ -194,6 +212,7 @@ class LLMService:
                 temperature=0.0,
                 max_context_tokens=self.settings.num_ctx,
                 json_mode=True,
+                cancellation_token=cancellation_token,
             )
             parsed = self._parse_json(result.text)
             if not parsed:
@@ -228,6 +247,8 @@ class LLMService:
                     if ev.get("source_id")
                 ]
             return filtered[:max_keep]
+        except GenerationCancelled:
+            raise
         except Exception as exc:
             logger.warning(
                 "Evidence validation failed. Using original evidences. Error: %s", exc
@@ -247,6 +268,7 @@ class LLMService:
         coverage_request: bool,
         retry_mode: bool = False,
         conversation_history: list[dict[str, str]] | None = None,
+        response_mode: str = "search",
     ) -> str:
         evidence_lines = []
         available_docs: list[str] = []
@@ -264,7 +286,9 @@ class LLMService:
                     "file_path": ev["file_path"],
                     "page_start": ev["page_start"],
                     "page_end": ev["page_end"],
-                    "text": self._compact_evidence_text(str(ev["text"])),
+                    "text": self._compact_evidence_text(
+                        str(ev["text"]), max_chars=1400
+                    ),
                 }
             )
             doc_name = str(ev.get("file_name", ""))
@@ -317,6 +341,56 @@ class LLMService:
             f"3) Mantenha no maximo 5 key_points, {qa_target or 3} suggested_qa e 6 claims.\n"
             "4) Se nao houver evidencia suficiente, retorne not_found=true e arrays vazios."
         )
+        mode_instruction = ""
+        if response_mode == "chat":
+            requested_qa = self._requested_qa_count(question)
+            if requested_qa:
+                min_evidences = min(max(3, requested_qa), len(prompt_evidences))
+            elif coverage_request:
+                min_evidences = min(4, len(prompt_evidences))
+            else:
+                min_evidences = min(2, len(prompt_evidences))
+            normalized_question = question.lower()
+            science_requested = any(
+                marker in normalized_question
+                for marker in (
+                    "ciencia",
+                    "ciência",
+                    "cientific",
+                    "científ",
+                    "comprovacao",
+                    "comprovação",
+                    "comprovad",
+                    "astronom",
+                    "nasa",
+                )
+            )
+            perspective_instruction = (
+                "- O usuario pediu comparacao cientifica: separe explicitamente o que vem das obras espiritas do que nao pode ser concluido por estas evidencias.\n"
+                if science_requested
+                else "- Responda pela perspectiva das obras espiritas recuperadas. Nao introduza ressalvas sobre comprovacao cientifica, astronomia moderna ou consenso academico que o usuario nao pediu.\n"
+            )
+            mode_instruction = (
+                "\nModo CHAT:\n"
+                "- Preencha answer com uma resposta direta, natural e conversacional em portugues.\n"
+                "- No JSON, escreva os campos not_found e answer primeiro, nessa ordem, para permitir a exibicao durante a geracao.\n"
+                "- Escreva answer em Markdown legivel. Use paragrafos curtos e, quando ajudar, titulos, listas, negrito, tabelas ou blocos de citacao.\n"
+                "- Nao use rotulos internos como Synopsis, Key Points ou Claims; transforme a estrutura em uma resposta bonita para o leitor.\n"
+                "- Se o usuario pedir perguntas e respostas, apresente cada pergunta como subtitulo numerado e a resposta logo abaixo, sem amontoar trechos em um unico paragrafo.\n"
+                "- Use o historico para compreender continuacoes, mas responda somente com fatos sustentados pelas evidencias.\n"
+                "- Deixe key_points e suggested_qa vazios, exceto se o usuario pedir explicitamente uma lista ou questionario.\n"
+                "- Mantenha claims e citacoes para auditoria, sem repeti-las mecanicamente em answer.\n"
+                "- Diga primeiro se e onde o tema aparece no acervo; depois explique o sentido que emerge dos trechos.\n"
+                "- Use expressoes como 'a obra afirma', 'o relato descreve' e 'isso pode ser interpretado' para separar citacao de leitura interpretativa.\n"
+                "- Nao trate indice remissivo, sumario ou lista de assuntos como prova do conteudo; eles apenas apontam para a pagina integral.\n"
+                f"- Considere o conjunto das evidencias e use pelo menos {min_evidences} passagens em claims quando elas forem relevantes; nao pare na primeira citacao.\n"
+                f"{perspective_instruction}"
+            )
+        else:
+            mode_instruction = (
+                "\nModo PESQUISA:\n"
+                "- Preencha answer com uma sintese curta e mantenha a resposta estruturada nos demais campos.\n"
+            )
         return (
             "Pergunta do usuario:\n"
             f"{question}\n\n"
@@ -337,6 +411,7 @@ class LLMService:
             f"{task_instruction}"
             f"{coverage_instruction}"
             f"{retry_instruction}"
+            f"{mode_instruction}"
         )
 
     @staticmethod

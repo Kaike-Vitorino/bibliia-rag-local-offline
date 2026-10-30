@@ -178,7 +178,30 @@ STOPWORDS_PT = {
     "fornecidos",
     "disponivel",
     "disponiveis",
+    # Verbos auxiliares e de existencia nao descrevem o assunto pesquisado.
+    "existe",
+    "existem",
+    "existia",
+    "existiam",
+    "existir",
+    "ser",
+    "sao",
+    "esta",
+    "estao",
+    "tem",
+    "ha",
 }
+
+
+QUERY_SYNONYMS_PT = {
+    "vida": ("habitantes", "habitado", "habitada", "viventes"),
+}
+
+
+def focus_stem_variants(stem: str) -> tuple[str, ...]:
+    if stem == "vida":
+        return ("vida", "habit", "vivent", "viv")
+    return (stem,)
 
 
 @dataclass
@@ -200,18 +223,45 @@ def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", no_punct).strip()
 
 
-def _repair_mojibake(text: str) -> str:
-    raw = (text or "").strip()
-    if not raw:
-        return ""
-    # Mojibake hints commonly seen as UTF-8 interpreted as Latin-1.
-    if chr(195) not in raw and chr(194) not in raw and "\ufffd" not in raw:
+def _mojibake_score(text: str) -> int:
+    """Count strong signs that UTF-8 bytes were decoded as a legacy charset."""
+    markers = ("Ã", "Â", "â€", "â€™", "â€œ", "â€\u009d", "ðŸ", "ï¿½", "\ufffd")
+    return sum(text.count(marker) for marker in markers)
+
+
+def repair_mojibake(text: str) -> str:
+    """Repair UTF-8/Latin-1 or UTF-8/CP1252 mojibake conservatively."""
+    raw = text or ""
+    if not raw or _mojibake_score(raw) == 0:
         return raw
-    try:
-        candidate = raw.encode("latin1").decode("utf-8")
-    except Exception:
-        return raw
-    return candidate if candidate else raw
+
+    best = raw
+    best_score = _mojibake_score(raw)
+    for encoding in ("latin1", "cp1252"):
+        try:
+            candidate = raw.encode(encoding).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+        candidate_score = _mojibake_score(candidate)
+        if candidate_score < best_score:
+            best = candidate
+            best_score = candidate_score
+    return best
+
+
+def repair_mojibake_value(value):
+    """Recursively repair strings in a JSON-compatible response."""
+    if isinstance(value, str):
+        return repair_mojibake(value)
+    if isinstance(value, list):
+        return [repair_mojibake_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: repair_mojibake_value(item) for key, item in value.items()}
+    return value
+
+
+# Backwards-compatible private name used by normalize_text and older imports.
+_repair_mojibake = repair_mojibake
 
 
 def expand_query_terms(question: str, max_terms: int = 16) -> list[str]:
@@ -227,6 +277,13 @@ def expand_query_terms(question: str, max_terms: int = 16) -> list[str]:
             seen.add(token)
         if len(terms) >= max_terms:
             return terms
+    for token in tokens:
+        for synonym in QUERY_SYNONYMS_PT.get(token, ()):
+            if synonym not in seen:
+                terms.append(synonym)
+                seen.add(synonym)
+            if len(terms) >= max_terms:
+                return terms
     for i in range(len(tokens) - 1):
         bigram = f"{tokens[i]} {tokens[i + 1]}"
         if bigram not in seen:

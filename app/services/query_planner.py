@@ -8,6 +8,7 @@ from typing import Any
 from app.config import Settings
 from app.providers.llm import LLMProvider, create_llm_provider
 from app.services.cache import TTLCache
+from app.services.cancellation import CancellationToken, GenerationCancelled
 from app.services.text_utils import STOPWORDS_PT, normalize_text
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,11 @@ class QueryPlanner:
             ttl_seconds=settings.cache_ttl_seconds,
         )
 
-    def plan(self, question: str) -> list[str]:
+    def plan(
+        self, question: str, cancellation_token: CancellationToken | None = None
+    ) -> list[str]:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         normalized_question = normalize_text(question)
         if not self.enabled or not normalized_question:
             return []
@@ -54,13 +59,22 @@ class QueryPlanner:
         if cached is not None:
             return cached
 
-        terms = self._call_planner(question, allowed_tokens=allowed_tokens)
+        terms = self._call_planner(
+            question,
+            allowed_tokens=allowed_tokens,
+            cancellation_token=cancellation_token,
+        )
         if not terms:
             terms = self._fallback_terms(normalized_question)
         self._cache.set(cache_key, terms)
         return terms
 
-    def _call_planner(self, question: str, allowed_tokens: set[str]) -> list[str]:
+    def _call_planner(
+        self,
+        question: str,
+        allowed_tokens: set[str],
+        cancellation_token: CancellationToken | None = None,
+    ) -> list[str]:
         try:
             result = self.provider.generate(
                 system=PLANNER_SYSTEM_PROMPT,
@@ -69,6 +83,7 @@ class QueryPlanner:
                 max_context_tokens=min(self.settings.num_ctx, 4096),
                 json_mode=True,
                 model=self.model,
+                cancellation_token=cancellation_token,
             )
             data = self._parse_json(result.text)
             if not isinstance(data, dict):
@@ -81,6 +96,8 @@ class QueryPlanner:
             if isinstance(alternates, list):
                 combined.extend([str(item) for item in alternates])
             return self._sanitize_terms(combined, allowed_tokens=allowed_tokens)
+        except GenerationCancelled:
+            raise
         except Exception as exc:
             logger.warning("Query planner LLM failed; falling back to heuristic extraction: %s", exc)
             return []

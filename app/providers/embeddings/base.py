@@ -3,9 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from app.services.cancellation import CancellationToken
 
 
 class EmbeddingDimensionError(RuntimeError):
@@ -38,9 +41,17 @@ class EmbeddingProvider(Protocol):
     name: str
     profile: EmbeddingProfile
 
-    def embed_documents(self, texts: list[str]) -> np.ndarray: ...
+    def embed_documents(
+        self,
+        texts: list[str],
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray: ...
 
-    def embed_query(self, text: str) -> np.ndarray: ...
+    def embed_query(
+        self,
+        text: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> np.ndarray: ...
 
     def health(self) -> dict[str, object]: ...
 

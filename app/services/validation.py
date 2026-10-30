@@ -10,6 +10,7 @@ class ResponseValidator:
         return {
             "not_found": True,
             "message": self.NOT_FOUND_MESSAGE,
+            "answer": "",
             "synopsis": "",
             "key_points": [],
             "suggested_qa": [],
@@ -125,10 +126,10 @@ class ResponseValidator:
 
         return {
             "not_found": False,
+            "answer": str(llm_response.get("answer", "")).strip(),
             "synopsis": str(llm_response.get("synopsis", "")).strip(),
             "key_points": [str(item).strip() for item in llm_response.get("key_points", []) if str(item).strip()],
             "suggested_qa": suggested_qa,
             "claims": claims,
             "sources": sources,
         }
-
