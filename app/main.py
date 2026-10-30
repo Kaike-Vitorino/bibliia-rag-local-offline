@@ -27,6 +27,9 @@ from app.models.schemas import (
     DocItem,
     DocsResponse,
     DocUpdateRequest,
+    DirectUploadRequest,
+    DirectUploadCompleteRequest,
+    DirectUploadResponse,
     HighlightResponse,
     IngestRequest,
     IngestResponse,
@@ -36,6 +39,8 @@ from app.models.schemas import (
 )
 from app.providers.llm import create_llm_provider
 from app.services.auth import AuthService, UserContext
+from app.services.cancellation import GenerationCancelled, GenerationManager
+from app.services.text_utils import repair_mojibake_value
 from app.services.chat import ChatService
 from app.services.embedding import EmbeddingService
 from app.services.highlights import HighlightService
@@ -45,6 +50,7 @@ from app.services.query_planner import QueryPlanner
 from app.services.retrieval import RetrievalService
 from app.services.storage import SupabaseStorage
 from app.services.upload import UploadService, UploadValidationError
+from app.services.direct_upload import DirectUploadService
 from app.services.validation import ResponseValidator
 from app.services.vector_store import create_vector_store
 
@@ -100,7 +106,9 @@ validator = ResponseValidator()
 chat_service = ChatService(db, retrieval_service, llm_service, validator)
 highlight_service = HighlightService(db)
 upload_service = UploadService(settings, ingestion_service, storage=storage)
+direct_upload_service = DirectUploadService(settings, db, storage) if storage else None
 auth_service = AuthService(settings, db)
+generation_manager = GenerationManager(db)
 
 
 def current_user(authorization: str | None = Header(default=None)) -> UserContext:
@@ -161,15 +169,19 @@ def _record_last_llm_usage(user_id: str, previous: Any) -> None:
     )
 
 
-def _chat_fallback(conversation_id: str, question: str) -> dict[str, Any]:
+def _chat_fallback(
+    conversation_id: str, question: str, mode: str = "search"
+) -> dict[str, Any]:
     fallback = validator.minimal_not_found()
     return {
         "conversation_id": conversation_id,
         "question": question,
+        "mode": mode,
         "searched_terms": [],
         "all_references": [],
         "not_found": fallback["not_found"],
         "message": "nao encontrado nos documentos",
+        "answer": fallback["answer"],
         "synopsis": fallback["synopsis"],
         "key_points": fallback["key_points"],
         "suggested_qa": fallback["suggested_qa"],
@@ -240,6 +252,8 @@ def auth_config() -> dict[str, Any]:
         "publishable_key": settings.supabase_publishable_key if settings.is_cloud else "",
         "email_suffix": "@biblioai.local",
         "signup_enabled": False,
+        "upload_mode": "direct" if settings.is_cloud else "multipart",
+        "upload_max_bytes": max(1, settings.upload_max_mb) * 1024 * 1024,
     }
 
 
@@ -277,6 +291,41 @@ async def upload_document(
         triggered_ingest=result.triggered_ingest,
         job_id=result.job_id,
     )
+
+
+@app.post("/upload/prepare", response_model=DirectUploadResponse)
+def prepare_direct_upload(
+    request: DirectUploadRequest,
+    user: UserContext = Depends(current_user),
+) -> DirectUploadResponse:
+    if direct_upload_service is None:
+        raise HTTPException(status_code=409, detail="Use /upload no modo local.")
+    _check_rate_limit(user, "upload")
+    try:
+        return DirectUploadResponse(**direct_upload_service.prepare(
+            user.id, request.file_name, request.content_type, request.size_bytes
+        ))
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except Exception as exc:
+        logger.exception("Failed to prepare direct upload")
+        raise HTTPException(status_code=502, detail="Falha ao preparar upload no storage.") from exc
+
+
+@app.post("/upload/complete", response_model=UploadResponse)
+def complete_direct_upload(
+    request: DirectUploadCompleteRequest,
+    user: UserContext = Depends(current_user),
+) -> UploadResponse:
+    if direct_upload_service is None:
+        raise HTTPException(status_code=409, detail="Use /upload no modo local.")
+    try:
+        return UploadResponse(**direct_upload_service.complete(user.id, request.upload_token))
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except Exception as exc:
+        logger.exception("Failed to complete direct upload")
+        raise HTTPException(status_code=502, detail="Falha ao confirmar arquivo no storage.") from exc
 
 
 @app.get("/ingest/status", response_model=IngestStatusResponse)
@@ -334,33 +383,83 @@ def retry_ingest(
         raise HTTPException(status_code=404, detail="Ingest job not found.") from exc
 
 
+def _run_chat_request(
+    request: ChatRequest,
+    *,
+    stream: bool,
+    user: UserContext,
+    persist_user_message: bool = True,
+    check_rate_limit: bool = True,
+):
+    if check_rate_limit:
+        _check_rate_limit(user, "question")
+    if request.conversation_id:
+        _owns_chat(request.conversation_id, user)
+    generation_id = request.generation_id or f"gen_{uuid.uuid4().hex}"
+    try:
+        cancellation_token = (
+            generation_manager.start(generation_id, request.conversation_id, user.id)
+            if request.conversation_id
+            else None
+        )
+    except GenerationCancelled as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    previous = llm_provider.last_result
+    if stream:
+        def event_stream() -> Generator[str, None, None]:
+            try:
+                yield from chat_service.answer_stream(
+                    request.question,
+                    request.conversation_id,
+                    user_id=user.id,
+                    mode=request.mode,
+                    generation_id=generation_id,
+                    user_message_id=request.message_id,
+                    persist_user_message=persist_user_message,
+                    cancellation_token=cancellation_token,
+                )
+                _record_last_llm_usage(user.id, previous)
+            except GenerationCancelled:
+                yield json.dumps(
+                    {"type": "cancelled", "generation_id": generation_id}
+                ) + "\n"
+            finally:
+                if cancellation_token is not None:
+                    generation_manager.finish(cancellation_token)
+
+        return StreamingResponse(event_stream(), media_type="application/x-ndjson")
+    try:
+        result = chat_service.answer(
+            request.question,
+            request.conversation_id,
+            user_id=user.id,
+            mode=request.mode,
+            generation_id=generation_id,
+            user_message_id=request.message_id,
+            persist_user_message=persist_user_message,
+            cancellation_token=cancellation_token,
+        )
+        _record_last_llm_usage(user.id, previous)
+        return result
+    except GenerationCancelled as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Unhandled chat failure")
+        return _chat_fallback(
+            request.conversation_id or "", request.question, request.mode
+        )
+    finally:
+        if cancellation_token is not None:
+            generation_manager.finish(cancellation_token)
+
+
 @app.post("/chat", response_model=None)
 def chat(
     request: ChatRequest,
     stream: bool = Query(False),
     user: UserContext = Depends(current_user),
 ):
-    _check_rate_limit(user, "question")
-    if request.conversation_id:
-        _owns_chat(request.conversation_id, user)
-    previous = llm_provider.last_result
-    if stream:
-        def event_stream() -> Generator[str, None, None]:
-            yield from chat_service.answer_stream(
-                request.question, request.conversation_id, user_id=user.id
-            )
-            _record_last_llm_usage(user.id, previous)
-
-        return StreamingResponse(event_stream(), media_type="application/x-ndjson")
-    try:
-        result = chat_service.answer(
-            request.question, request.conversation_id, user_id=user.id
-        )
-        _record_last_llm_usage(user.id, previous)
-        return result
-    except Exception:
-        logger.exception("Unhandled chat failure")
-        return _chat_fallback(request.conversation_id or "", request.question)
+    return _run_chat_request(request, stream=stream, user=user)
 
 
 @app.get("/chats", response_model=ChatsResponse)
@@ -439,10 +538,11 @@ def get_chat_messages(
     chat_id: str, user: UserContext = Depends(current_user)
 ) -> ChatMessagesResponse:
     _owns_chat(chat_id, user)
+    order_sql = "created_at ASC, id ASC" if settings.is_cloud else "rowid ASC"
     rows = db.fetchall(
-        """
+        f"""
         SELECT id, role, content_json, created_at FROM messages
-        WHERE conversation_id = ? ORDER BY created_at ASC, id ASC
+        WHERE conversation_id = ? ORDER BY {order_sql}
         """,
         [chat_id],
     )
@@ -450,7 +550,7 @@ def get_chat_messages(
     for row in rows:
         try:
             content = json.loads(row["content_json"] or "{}")
-            content = content if isinstance(content, dict) else {}
+            content = repair_mojibake_value(content) if isinstance(content, dict) else {}
         except (TypeError, ValueError, json.JSONDecodeError):
             content = {}
         messages.append(
@@ -470,8 +570,65 @@ def post_chat_message(
     user: UserContext = Depends(current_user),
 ):
     _owns_chat(chat_id, user)
-    forwarded = ChatRequest(question=request.question, conversation_id=chat_id)
-    return chat(forwarded, stream=stream, user=user)
+    forwarded = ChatRequest(
+        question=request.question,
+        conversation_id=chat_id,
+        mode=request.mode,
+        generation_id=request.generation_id,
+        message_id=request.message_id,
+    )
+    return _run_chat_request(forwarded, stream=stream, user=user)
+
+
+@app.post("/chats/{chat_id}/generations/{generation_id}/cancel")
+def cancel_chat_generation(
+    chat_id: str,
+    generation_id: str,
+    user: UserContext = Depends(current_user),
+) -> dict[str, bool]:
+    _owns_chat(chat_id, user)
+    active_here = generation_manager.cancel(generation_id, chat_id, user.id)
+    chat_service.remove_generation_response(chat_id, generation_id)
+    return {"ok": True, "active_here": active_here}
+
+
+@app.post("/chats/{chat_id}/messages/{message_id}/regenerate", response_model=None)
+def regenerate_chat_message(
+    chat_id: str,
+    message_id: str,
+    request: ChatRequest,
+    stream: bool = Query(False),
+    user: UserContext = Depends(current_user),
+):
+    _owns_chat(chat_id, user)
+    # Validate quota before mutating/truncating the stored conversation.
+    _check_rate_limit(user, "question")
+    generation_manager.cancel_chat(chat_id, user.id)
+    generation_id = request.generation_id or f"gen_{uuid.uuid4().hex}"
+    try:
+        chat_service.edit_user_message_and_truncate(
+            chat_id,
+            message_id,
+            request.question,
+            request.mode,
+            generation_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Mensagem nao encontrada.") from exc
+    forwarded = ChatRequest(
+        question=request.question,
+        conversation_id=chat_id,
+        mode=request.mode,
+        generation_id=generation_id,
+        message_id=message_id,
+    )
+    return _run_chat_request(
+        forwarded,
+        stream=stream,
+        user=user,
+        persist_user_message=False,
+        check_rate_limit=False,
+    )
 
 
 @app.get("/docs", response_model=DocsResponse)
@@ -519,7 +676,10 @@ def delete_doc(
     row = db.fetchone("SELECT id, file_path FROM docs WHERE id = ?", [doc_id])
     if row is None:
         raise HTTPException(status_code=404, detail="Document not found.")
-    db.execute("DELETE FROM docs WHERE id = ?", [doc_id])
+    with db.transaction() as cursor:
+        if not settings.is_cloud:
+            cursor.execute("DELETE FROM chunks_fts WHERE doc_id = ?", [doc_id])
+        cursor.execute("DELETE FROM docs WHERE id = ?", [doc_id])
     if settings.is_cloud and storage:
         try:
             storage.remove(str(row["file_path"]))

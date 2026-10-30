@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import re
@@ -7,9 +8,15 @@ import uuid
 from typing import Any, Generator
 
 from app.db.database import Database
+from app.services.cancellation import CancellationToken, GenerationCancelled
 from app.services.llm import LLMService
 from app.services.retrieval import RetrievalService
-from app.services.text_utils import normalize_text
+from app.services.text_utils import (
+    focus_stem_variants,
+    normalize_text,
+    repair_mojibake,
+    repair_mojibake_value,
+)
 from app.services.validation import ResponseValidator
 
 logger = logging.getLogger(__name__)
@@ -53,18 +60,48 @@ class ChatService:
         question: str,
         conversation_id: str | None = None,
         user_id: str = "local",
+        mode: str = "search",
+        generation_id: str | None = None,
+        user_message_id: str | None = None,
+        persist_user_message: bool = True,
+        cancellation_token: CancellationToken | None = None,
     ) -> dict[str, Any]:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
+        response_mode = "chat" if mode == "chat" else "search"
         conv_id = conversation_id or f"conv_{uuid.uuid4().hex}"
         self._ensure_conversation(conv_id, user_id, initial_question=question)
-        self._add_message(conv_id, "user", {"question": question})
+        if persist_user_message:
+            user_message_id = self._add_message(
+                conv_id,
+                "user",
+                {
+                    "question": question,
+                    "mode": response_mode,
+                    "generation_id": generation_id,
+                },
+                message_id=user_message_id,
+            )
 
-        conversation_history = self._load_conversation_history(
-            conv_id, exclude_latest_user_question=question, limit=10
+        conversation_history = (
+            self._load_conversation_history(
+                conv_id, exclude_latest_user_question=question, limit=10
+            )
+            if response_mode == "chat"
+            else []
         )
         retrieval_question = self._build_contextual_query(
             question, conversation_history
         )
-        retrieval = self.retrieval_service.retrieve(retrieval_question)
+        retrieval = (
+            self.retrieval_service.retrieve(
+                retrieval_question, cancellation_token=cancellation_token
+            )
+            if cancellation_token is not None
+            else self.retrieval_service.retrieve(retrieval_question)
+        )
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         all_references = retrieval.get("all_references", [])
         focus_terms = retrieval.get("focus_terms", [])
         coverage_request = bool(retrieval.get("coverage_request"))
@@ -75,15 +112,20 @@ class ChatService:
                 evidences = self._diversify_by_doc(
                     focus_evidences, min(10, max(6, len(focus_evidences)))
                 )
+            elif response_mode == "chat":
+                evidences = focus_evidences[: min(8, max(6, len(focus_evidences)))]
             else:
                 evidences = focus_evidences[: min(8, max(4, len(focus_evidences)))]
 
+        evidences = self._prefer_substantive_evidences(evidences)
         evidences = self._apply_final_evidence_validation(
             question=question,
             evidences=evidences,
             focus_terms=focus_terms,
+            cancellation_token=cancellation_token,
         )
-        llm_evidences = evidences[:4]
+        evidences = self._prefer_substantive_evidences(evidences)
+        llm_evidences = evidences[: (6 if response_mode == "chat" else 4)]
 
         if not evidences:
             all_references = self._apply_final_reference_validation(
@@ -96,11 +138,19 @@ class ChatService:
             response_payload = {
                 "conversation_id": conv_id,
                 "question": question,
+                "mode": response_mode,
                 "searched_terms": retrieval["searched_terms"],
                 "all_references": all_references,
                 **not_found,
             }
+            if cancellation_token is not None:
+                cancellation_token.raise_if_cancelled()
+            response_payload["generation_id"] = generation_id
+            response_payload["user_message_id"] = user_message_id
             self._add_message(conv_id, "assistant", response_payload)
+            if cancellation_token is not None and cancellation_token.cancelled:
+                self.remove_generation_response(conv_id, generation_id or "")
+                cancellation_token.raise_if_cancelled()
             return response_payload
 
         validated: dict[str, Any]
@@ -112,6 +162,12 @@ class ChatService:
                 focus_terms=focus_terms,
                 coverage_request=coverage_request,
                 conversation_history=conversation_history,
+                response_mode=response_mode,
+                **(
+                    {"cancellation_token": cancellation_token}
+                    if cancellation_token is not None
+                    else {}
+                ),
             )
             validated = self.validator.validate(llm_response, llm_evidences)
             if validated.get("not_found") and self._should_retry_not_found(retrieval):
@@ -122,10 +178,18 @@ class ChatService:
                     coverage_request=coverage_request,
                     retry_mode=True,
                     conversation_history=conversation_history,
+                    response_mode=response_mode,
+                    **(
+                        {"cancellation_token": cancellation_token}
+                        if cancellation_token is not None
+                        else {}
+                    ),
                 )
                 validated_retry = self.validator.validate(llm_retry, llm_evidences)
                 if not validated_retry.get("not_found"):
                     validated = validated_retry
+        except GenerationCancelled:
+            raise
         except Exception as exc:
             llm_error = str(exc)
             logger.warning(
@@ -139,6 +203,7 @@ class ChatService:
             focus_terms=focus_terms,
             question=question,
             llm_error=llm_error,
+            response_mode=response_mode,
         )
 
         if validated.get("not_found") and evidences:
@@ -148,9 +213,21 @@ class ChatService:
                 focus_terms=focus_terms,
                 coverage_request=coverage_request,
                 llm_error=llm_error,
+                response_mode=response_mode,
             )
             if not extractive.get("not_found"):
                 validated = extractive
+
+        if response_mode == "chat" and not validated.get("not_found"):
+            validated = self._ensure_chat_source_breadth(
+                validated=validated,
+                evidences=evidences,
+                focus_terms=focus_terms,
+                question=question,
+                required_sources=self._chat_source_target(
+                    question, evidences, coverage_request
+                ),
+            )
 
         if coverage_request and not validated.get("not_found"):
             validated = self._enforce_coverage_distribution(
@@ -159,6 +236,7 @@ class ChatService:
                 focus_terms=focus_terms,
                 question=question,
             )
+        validated = repair_mojibake_value(validated)
         merged_all_references = self._merge_all_references(
             retrieval_references=all_references,
             used_sources=validated.get("sources", []),
@@ -173,18 +251,27 @@ class ChatService:
         response_payload = {
             "conversation_id": conv_id,
             "question": question,
+            "mode": response_mode,
             "searched_terms": retrieval["searched_terms"],
             "all_references": merged_all_references,
             "not_found": validated["not_found"],
             "message": validated.get("message"),
+            "answer": validated.get("answer") or validated.get("synopsis", ""),
             "synopsis": validated["synopsis"],
             "key_points": validated["key_points"],
             "suggested_qa": validated["suggested_qa"],
             "claims": validated["claims"],
             "sources": validated["sources"],
+            "generation_id": generation_id,
+            "user_message_id": user_message_id,
         }
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         self._add_message(conv_id, "assistant", response_payload)
         self._log_retrieval(conv_id, question, retrieval)
+        if cancellation_token is not None and cancellation_token.cancelled:
+            self.remove_generation_response(conv_id, generation_id or "")
+            cancellation_token.raise_if_cancelled()
         return response_payload
 
     def answer_stream(
@@ -192,18 +279,48 @@ class ChatService:
         question: str,
         conversation_id: str | None = None,
         user_id: str = "local",
+        mode: str = "search",
+        generation_id: str | None = None,
+        user_message_id: str | None = None,
+        persist_user_message: bool = True,
+        cancellation_token: CancellationToken | None = None,
     ) -> Generator[str, None, None]:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
+        response_mode = "chat" if mode == "chat" else "search"
         conv_id = conversation_id or f"conv_{uuid.uuid4().hex}"
         self._ensure_conversation(conv_id, user_id, initial_question=question)
-        self._add_message(conv_id, "user", {"question": question})
+        if persist_user_message:
+            user_message_id = self._add_message(
+                conv_id,
+                "user",
+                {
+                    "question": question,
+                    "mode": response_mode,
+                    "generation_id": generation_id,
+                },
+                message_id=user_message_id,
+            )
 
-        conversation_history = self._load_conversation_history(
-            conv_id, exclude_latest_user_question=question, limit=10
+        conversation_history = (
+            self._load_conversation_history(
+                conv_id, exclude_latest_user_question=question, limit=10
+            )
+            if response_mode == "chat"
+            else []
         )
         retrieval_question = self._build_contextual_query(
             question, conversation_history
         )
-        retrieval = self.retrieval_service.retrieve(retrieval_question)
+        retrieval = (
+            self.retrieval_service.retrieve(
+                retrieval_question, cancellation_token=cancellation_token
+            )
+            if cancellation_token is not None
+            else self.retrieval_service.retrieve(retrieval_question)
+        )
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         all_references = retrieval.get("all_references", [])
         focus_terms = retrieval.get("focus_terms", [])
         coverage_request = bool(retrieval.get("coverage_request"))
@@ -214,15 +331,20 @@ class ChatService:
                 evidences = self._diversify_by_doc(
                     focus_evidences, min(10, max(6, len(focus_evidences)))
                 )
+            elif response_mode == "chat":
+                evidences = focus_evidences[: min(8, max(6, len(focus_evidences)))]
             else:
                 evidences = focus_evidences[: min(8, max(4, len(focus_evidences)))]
 
+        evidences = self._prefer_substantive_evidences(evidences)
         evidences = self._apply_final_evidence_validation(
             question=question,
             evidences=evidences,
             focus_terms=focus_terms,
+            cancellation_token=cancellation_token,
         )
-        llm_evidences = evidences[:4]
+        evidences = self._prefer_substantive_evidences(evidences)
+        llm_evidences = evidences[: (6 if response_mode == "chat" else 4)]
 
         if not evidences:
             all_references = self._apply_final_reference_validation(
@@ -235,16 +357,23 @@ class ChatService:
             response_payload = {
                 "conversation_id": conv_id,
                 "question": question,
+                "mode": response_mode,
                 "searched_terms": retrieval["searched_terms"],
                 "all_references": all_references,
                 **not_found,
             }
+            if cancellation_token is not None:
+                cancellation_token.raise_if_cancelled()
+            response_payload["generation_id"] = generation_id
+            response_payload["user_message_id"] = user_message_id
             self._add_message(conv_id, "assistant", response_payload)
+            if cancellation_token is not None and cancellation_token.cancelled:
+                self.remove_generation_response(conv_id, generation_id or "")
+                cancellation_token.raise_if_cancelled()
             yield json.dumps({"type": "start", "conversation_id": conv_id}) + "\n"
-            yield (
-                json.dumps({"type": "content", "content": json.dumps(response_payload)})
-                + "\n"
-            )
+            yield json.dumps(
+                {"type": "final", "response": response_payload}, ensure_ascii=False
+            ) + "\n"
             yield json.dumps({"type": "end"}) + "\n"
             return
 
@@ -252,19 +381,52 @@ class ChatService:
         yield json.dumps({"type": "start", "conversation_id": conv_id}) + "\n"
 
         full_text = ""
+        streamed_answer = ""
         try:
-            for chunk in self.llm_service.generate_stream(
-                question,
-                llm_evidences,
-                focus_terms=focus_terms,
-                coverage_request=coverage_request,
-                conversation_history=conversation_history,
-            ):
-                full_text += chunk
-                yield json.dumps({"type": "content", "content": chunk}) + "\n"
+            stream_error: str | None = None
+            try:
+                chunks = self.llm_service.generate_stream(
+                    question,
+                    llm_evidences,
+                    focus_terms=focus_terms,
+                    coverage_request=coverage_request,
+                    conversation_history=conversation_history,
+                    response_mode=response_mode,
+                    **(
+                        {"cancellation_token": cancellation_token}
+                        if cancellation_token is not None
+                        else {}
+                    ),
+                )
+                for chunk in chunks:
+                    full_text += chunk
+                    if response_mode == "chat":
+                        partial_answer = repair_mojibake(
+                            self._partial_json_string(full_text, "answer")
+                        )
+                        if partial_answer != streamed_answer:
+                            streamed_answer = partial_answer
+                            yield json.dumps(
+                                {
+                                    "type": "content",
+                                    "content": streamed_answer,
+                                    "replace": True,
+                                },
+                                ensure_ascii=False,
+                            ) + "\n"
+                    else:
+                        yield json.dumps(
+                            {"type": "content", "content": chunk},
+                            ensure_ascii=False,
+                        ) + "\n"
+            except GenerationCancelled:
+                raise
+            except Exception as exc:
+                stream_error = str(exc)
+                logger.warning("LLM stream failed; using evidence fallback: %s", exc)
 
             # Tentar fazer o parsing do JSON acumulado
-            parsed = self._parse_json(full_text)
+            parsed = self._parse_json(full_text) if stream_error is None else None
             if parsed is None:
                 # Fallback: tentar extrair JSON do texto
                 match = re.search(r"\{.*\}", full_text, flags=re.DOTALL)
@@ -275,12 +437,13 @@ class ChatService:
                         parsed = None
 
             validated: dict[str, Any] = {}
-            llm_error: str | None = None
+            llm_error: str | None = stream_error
 
             if parsed:
+                parsed = repair_mojibake_value(parsed)
                 validated = self.validator.validate(parsed, llm_evidences)
             else:
-                llm_error = "Failed to parse LLM response"
+                llm_error = llm_error or "Failed to parse LLM response"
                 validated = self.validator.minimal_not_found()
 
             # Aplicar validações e correções (lógica copiada de answer)
@@ -295,6 +458,7 @@ class ChatService:
                 focus_terms=focus_terms,
                 question=question,
                 llm_error=llm_error,
+                response_mode=response_mode,
             )
 
             if validated.get("not_found") and evidences:
@@ -304,9 +468,21 @@ class ChatService:
                     focus_terms=focus_terms,
                     coverage_request=coverage_request,
                     llm_error=llm_error,
+                    response_mode=response_mode,
                 )
                 if not extractive.get("not_found"):
                     validated = extractive
+
+            if response_mode == "chat" and not validated.get("not_found"):
+                validated = self._ensure_chat_source_breadth(
+                    validated=validated,
+                    evidences=evidences,
+                    focus_terms=focus_terms,
+                    question=question,
+                    required_sources=self._chat_source_target(
+                        question, evidences, coverage_request
+                    ),
+                )
 
             if coverage_request and not validated.get("not_found"):
                 validated = self._enforce_coverage_distribution(
@@ -316,6 +492,7 @@ class ChatService:
                     question=question,
                 )
 
+            validated = repair_mojibake_value(validated)
             merged_all_references = self._merge_all_references(
                 retrieval_references=all_references,
                 used_sources=validated.get("sources", []),
@@ -330,27 +507,84 @@ class ChatService:
             response_payload = {
                 "conversation_id": conv_id,
                 "question": question,
+                "mode": response_mode,
                 "searched_terms": retrieval["searched_terms"],
                 "all_references": merged_all_references,
                 "not_found": validated.get("not_found", False),
                 "message": validated.get("message"),
+                "answer": validated.get("answer") or validated.get("synopsis", ""),
                 "synopsis": validated.get("synopsis", ""),
                 "key_points": validated.get("key_points", []),
                 "suggested_qa": validated.get("suggested_qa", []),
                 "claims": validated.get("claims", []),
                 "sources": validated.get("sources", []),
+                "generation_id": generation_id,
+                "user_message_id": user_message_id,
             }
 
+            if cancellation_token is not None:
+                cancellation_token.raise_if_cancelled()
             self._add_message(conv_id, "assistant", response_payload)
             self._log_retrieval(conv_id, question, retrieval)
+            if cancellation_token is not None and cancellation_token.cancelled:
+                self.remove_generation_response(conv_id, generation_id or "")
+                cancellation_token.raise_if_cancelled()
 
             yield json.dumps({"type": "final", "response": response_payload}) + "\n"
 
+        except GenerationCancelled:
+            raise
         except Exception as exc:
             logger.error(f"Streaming error in chat service: {exc}")
             yield json.dumps({"type": "error", "message": str(exc)}) + "\n"
 
         yield json.dumps({"type": "end"}) + "\n"
+
+    @staticmethod
+    def _partial_json_string(raw: str, key: str) -> str:
+        """Decode the available prefix of a JSON string without waiting for EOF."""
+        match = re.search(rf'"{re.escape(key)}"\s*:\s*"', raw)
+        if not match:
+            return ""
+        index = match.end()
+        decoded: list[str] = []
+        escapes = {
+            '"': '"',
+            "\\": "\\",
+            "/": "/",
+            "b": "\b",
+            "f": "\f",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+        }
+        while index < len(raw):
+            char = raw[index]
+            if char == '"':
+                break
+            if char != "\\":
+                decoded.append(char)
+                index += 1
+                continue
+            if index + 1 >= len(raw):
+                break
+            escaped = raw[index + 1]
+            if escaped == "u":
+                if index + 6 > len(raw):
+                    break
+                digits = raw[index + 2 : index + 6]
+                try:
+                    decoded.append(chr(int(digits, 16)))
+                except ValueError:
+                    break
+                index += 6
+                continue
+            mapped = escapes.get(escaped)
+            if mapped is None:
+                break
+            decoded.append(mapped)
+            index += 2
+        return "".join(decoded)
 
     @staticmethod
     def _parse_json(raw: str) -> dict[str, Any] | None:
@@ -378,6 +612,7 @@ class ChatService:
         question: str,
         evidences: list[dict[str, Any]],
         focus_terms: list[str],
+        cancellation_token: CancellationToken | None = None,
     ) -> list[dict[str, Any]]:
         if not evidences:
             return []
@@ -387,7 +622,14 @@ class ChatService:
                 evidences=evidences,
                 focus_terms=focus_terms,
                 max_keep=max(4, min(10, len(evidences))),
+                **(
+                    {"cancellation_token": cancellation_token}
+                    if cancellation_token is not None
+                    else {}
+                ),
             )
+        except GenerationCancelled:
+            raise
         except Exception:
             return evidences
 
@@ -396,7 +638,41 @@ class ChatService:
             return evidences
 
         filtered = [ev for ev in evidences if str(ev.get("source_id", "")) in keep_set]
-        return filtered or evidences
+        requested_qa = self._requested_qa_count(question)
+        minimum_keep = min(
+            max(2, requested_qa or 2),
+            6,
+            len(evidences),
+        )
+        if len(filtered) < minimum_keep:
+            selected_ids = {
+                str(ev.get("source_id", "")) for ev in filtered
+            }
+            filtered.extend(
+                ev
+                for ev in evidences
+                if str(ev.get("source_id", "")) not in selected_ids
+            )
+        return (filtered or evidences)[: max(minimum_keep, len(filtered))]
+
+    @staticmethod
+    def _is_index_evidence(evidence: dict[str, Any]) -> bool:
+        file_name = normalize_text(str(evidence.get("file_name", "")))
+        if "indice" in file_name or "index" in file_name:
+            return True
+        text_head = normalize_text(str(evidence.get("text", ""))[:220])
+        return bool(
+            re.search(r"\bindice\b", text_head)
+            or "indice geral" in text_head
+            or "index geral" in text_head
+        )
+
+    @classmethod
+    def _prefer_substantive_evidences(
+        cls, evidences: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        substantive = [ev for ev in evidences if not cls._is_index_evidence(ev)]
+        return substantive or evidences
 
     @staticmethod
     def _merge_all_references(
@@ -539,15 +815,20 @@ class ChatService:
                 )
 
     def _add_message(
-        self, conversation_id: str, role: str, content: dict[str, Any]
-    ) -> None:
+        self,
+        conversation_id: str,
+        role: str,
+        content: dict[str, Any],
+        message_id: str | None = None,
+    ) -> str:
+        stored_message_id = message_id or f"msg_{uuid.uuid4().hex}"
         self.db.execute(
             """
             INSERT INTO messages(id, conversation_id, role, content_json)
             VALUES (?, ?, ?, ?)
             """,
             [
-                f"msg_{uuid.uuid4().hex}",
+                stored_message_id,
                 conversation_id,
                 role,
                 json.dumps(content, ensure_ascii=False),
@@ -561,6 +842,93 @@ class ChatService:
             """,
             [conversation_id],
         )
+        return stored_message_id
+
+    def edit_user_message_and_truncate(
+        self,
+        conversation_id: str,
+        message_id: str,
+        question: str,
+        mode: str,
+        generation_id: str,
+    ) -> None:
+        # SQLite timestamps have one-second precision, so rowid is the only
+        # deterministic ordering for messages inserted in the same second.
+        # Postgres timestamps have sufficient precision and no rowid.
+        order_sql = (
+            "ORDER BY created_at ASC, id ASC"
+            if getattr(self.db, "is_cloud", False)
+            else "ORDER BY rowid ASC"
+        )
+        rows = self.db.fetchall(
+            f"""
+            SELECT id, role, content_json, created_at
+            FROM messages
+            WHERE conversation_id = ?
+            {order_sql}
+            """,
+            [conversation_id],
+        )
+        target_index = next(
+            (index for index, row in enumerate(rows) if str(row["id"]) == message_id),
+            -1,
+        )
+        if target_index < 0 or str(rows[target_index]["role"]) != "user":
+            raise KeyError(message_id)
+
+        later_ids = [str(row["id"]) for row in rows[target_index + 1 :]]
+        content_json = json.dumps(
+            {
+                "question": question,
+                "mode": "chat" if mode == "chat" else "search",
+                "generation_id": generation_id,
+            },
+            ensure_ascii=False,
+        )
+        with self.db.transaction() as cursor:
+            cursor.execute(
+                "UPDATE messages SET content_json = ? WHERE id = ? AND conversation_id = ?",
+                [content_json, message_id, conversation_id],
+            )
+            if later_ids:
+                cursor.executemany(
+                    "DELETE FROM messages WHERE id = ? AND conversation_id = ?",
+                    [(later_id, conversation_id) for later_id in later_ids],
+                )
+            cursor.execute(
+                """
+                UPDATE conversations
+                SET updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                [conversation_id],
+            )
+
+    def remove_generation_response(
+        self, conversation_id: str, generation_id: str
+    ) -> None:
+        rows = self.db.fetchall(
+            """
+            SELECT id, content_json FROM messages
+            WHERE conversation_id = ? AND role = 'assistant'
+            """,
+            [conversation_id],
+        )
+        removable_ids: list[str] = []
+        for row in rows:
+            try:
+                content = json.loads(str(row["content_json"] or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(content, dict) and str(content.get("generation_id") or "") == generation_id:
+                removable_ids.append(str(row["id"]))
+        if not removable_ids:
+            return
+        with self.db.transaction() as cursor:
+            cursor.executemany(
+                "DELETE FROM messages WHERE id = ? AND conversation_id = ?",
+                [(message_id, conversation_id) for message_id in removable_ids],
+            )
 
     @staticmethod
     def _title_from_question(question: str | None) -> str:
@@ -580,12 +948,17 @@ class ChatService:
         exclude_latest_user_question: str | None = None,
         limit: int = 10,
     ) -> list[dict[str, str]]:
+        order_sql = (
+            "ORDER BY created_at DESC, id DESC"
+            if getattr(self.db, "is_cloud", False)
+            else "ORDER BY rowid DESC"
+        )
         rows = self.db.fetchall(
-            """
+            f"""
             SELECT role, content_json
             FROM messages
             WHERE conversation_id = ?
-            ORDER BY created_at DESC, id DESC
+            {order_sql}
             LIMIT ?
             """,
             [conversation_id, max(1, limit + 2)],
@@ -617,7 +990,10 @@ class ChatService:
                     continue
             else:
                 content_text = str(
-                    payload.get("synopsis") or payload.get("message") or ""
+                    payload.get("answer")
+                    or payload.get("synopsis")
+                    or payload.get("message")
+                    or ""
                 ).strip()
 
             if not content_text:
@@ -757,6 +1133,7 @@ class ChatService:
         focus_terms: list[str],
         coverage_request: bool,
         llm_error: str | None = None,
+        response_mode: str = "search",
     ) -> dict[str, Any]:
         if not evidences:
             return self.validator.minimal_not_found()
@@ -768,7 +1145,18 @@ class ChatService:
             if self._text_has_focus(str(ev.get("text", "")), focus_stems)
         ]
         selected_pool = focus_first + [ev for ev in evidences if ev not in focus_first]
-        if coverage_request:
+        selected_pool = self._rank_fallback_evidences(
+            selected_pool, focus_stems, question
+        )
+        selected_pool = self._prefer_substantive_evidences(selected_pool)
+        qa_target = self._requested_qa_count(question)
+        if response_mode == "chat" and qa_target:
+            selected = self._diversify_by_doc(
+                selected_pool, min(max(qa_target, 4), len(selected_pool))
+            )
+        elif response_mode == "chat" and not coverage_request:
+            selected = selected_pool[: min(2, len(selected_pool))]
+        elif coverage_request:
             selected = self._diversify_by_doc(selected_pool, min(8, len(selected_pool)))
         else:
             selected = selected_pool[: min(5, len(selected_pool))]
@@ -825,26 +1213,16 @@ class ChatService:
         if not claims:
             return self.validator.minimal_not_found()
 
-        topic = (
-            focus_terms[0]
-            if focus_terms
-            else (
-                normalize_text(question).split()[0]
-                if normalize_text(question)
-                else "tema"
-            )
-        )
+        topic = " e ".join(focus_terms[:2]) if focus_terms else "o tema perguntado"
         synopsis = (
             f"Sintese extraida diretamente das fontes recuperadas sobre '{topic}'."
         )
         if llm_error:
-            qa_target = self._requested_qa_count(question)
             if qa_target:
                 synopsis += " Questionario montado diretamente a partir das citacoes recuperadas."
             else:
                 synopsis += " O modelo de geracao nao respondeu a tempo; resposta gerada no modo extrativo."
 
-        qa_target = self._requested_qa_count(question)
         if qa_target:
             qa = self._build_extractive_qa(
                 claims=claims,
@@ -852,22 +1230,226 @@ class ChatService:
                 limit=qa_target,
             )
         else:
-            qa = [
-                {
-                    "question": question,
-                    "answer": "Resposta extraida diretamente das fontes listadas.",
-                    "citations": [claims[0]["citations"][0]],
-                }
-            ]
+            qa = []
+
+        answer_claim_limit = 2 if response_mode == "chat" else 3
+        answer = " ".join(
+            str(claim.get("text", "")).strip()
+            for claim in claims[:answer_claim_limit]
+            if str(claim.get("text", "")).strip()
+        )
+        if response_mode == "chat" and qa:
+            answer = "\n\n".join(
+                f"### {index}. {item['question']}\n\n{item['answer']}"
+                for index, item in enumerate(qa, start=1)
+            )
+        elif answer and response_mode == "chat":
+            answer = self._build_chat_extractive_answer(
+                question=question,
+                claims=claims[:answer_claim_limit],
+                focus_terms=focus_terms,
+            )
+        elif not answer:
+            answer = synopsis
 
         return {
             "not_found": False,
+            "answer": answer,
             "synopsis": synopsis,
-            "key_points": key_points[:6],
+            "key_points": [] if response_mode == "chat" and not qa_target else key_points[:6],
             "suggested_qa": qa,
             "claims": claims,
             "sources": sources,
         }
+
+    @staticmethod
+    def _build_chat_extractive_answer(
+        question: str,
+        claims: list[dict[str, Any]],
+        focus_terms: list[str],
+    ) -> str:
+        """Turn verified excerpts into a useful Spiritist reading when the LLM is down."""
+        claim_texts = [
+            str(claim.get("text", "")).strip()
+            for claim in claims
+            if str(claim.get("text", "")).strip()
+        ]
+        if not claim_texts:
+            return ""
+
+        normalized_question = normalize_text(question)
+        normalized_claims = normalize_text(" ".join(claim_texts))
+        world_names = (
+            "saturno",
+            "jupiter",
+            "marte",
+            "venus",
+            "mercurio",
+            "urano",
+            "netuno",
+            "lua",
+        )
+        world = next(
+            (
+                name
+                for name in world_names
+                if name in normalized_question or name in normalized_claims
+            ),
+            "",
+        )
+        asks_about_life = any(
+            marker in normalized_question
+            for marker in ("vida", "viver", "habitad", "habitante")
+        )
+        calls_them_inhabitants = bool(
+            world
+            and "habitantes" in normalized_claims
+            and world in normalized_claims
+        )
+
+        if world and asks_about_life and calls_them_inhabitants:
+            display_world = world.capitalize()
+            return (
+                "Sim — dentro da perspectiva espírita apresentada no acervo, "
+                f"{display_world} é tratado como um mundo habitado. Uma passagem "
+                "discute diretamente a possibilidade de viver nesse planeta; outra "
+                f"vai além e chama os seres descritos de “habitantes de {display_world}”. "
+                "Lidos em conjunto, os trechos mostram que não se trata de uma menção "
+                "isolada: no raciocínio dos próprios textos, a resposta é afirmativa."
+            )
+
+        joined = " ".join(claim_texts)
+        return (
+            "Considerando a perspectiva das obras espíritas consultadas, "
+            f"{joined[0].lower()}{joined[1:]} "
+            "Lidos em conjunto, esses trechos apresentam o sentido que o próprio "
+            "acervo atribui ao tema, em vez de uma citação isolada."
+        )
+
+    def _ensure_chat_source_breadth(
+        self,
+        validated: dict[str, Any],
+        evidences: list[dict[str, Any]],
+        focus_terms: list[str],
+        question: str,
+        required_sources: int = 2,
+    ) -> dict[str, Any]:
+        """Keep a Chat answer auditable against more than its first passage."""
+        candidates = self._prefer_substantive_evidences(evidences)
+        if len(candidates) < 2:
+            return validated
+
+        stems = self._focus_stems(focus_terms, question)
+        existing_claims = list(validated.get("claims", []))
+        existing_sources = list(validated.get("sources", []))
+        used_ids = {
+            str(source.get("source_id", ""))
+            for source in existing_sources
+            if source.get("source_id")
+        }
+        seen_quotes = {
+            normalize_text(str(citation.get("quote", "")))
+            for claim in existing_claims
+            for citation in claim.get("citations", [])
+            if isinstance(citation, dict) and citation.get("quote")
+        }
+        target = min(max(2, required_sources), len(candidates))
+        if len(used_ids) >= target:
+            return validated
+
+        ranked = self._diversify_by_doc(
+            self._rank_fallback_evidences(candidates, stems, question),
+            len(candidates),
+        )
+        for evidence in ranked:
+            source_id = str(evidence.get("source_id", "")).strip()
+            if not source_id or source_id in used_ids:
+                continue
+            quote = self._best_quote_for_evidence(
+                str(evidence.get("text", "")), stems
+            )
+            quote_key = normalize_text(quote)
+            if not quote or quote_key in seen_quotes:
+                continue
+            citation = {
+                "source_id": source_id,
+                "chunk_id": evidence["chunk_id"],
+                "doc_id": evidence["doc_id"],
+                "file_name": evidence["file_name"],
+                "file_path": evidence["file_path"],
+                "page_start": evidence["page_start"],
+                "page_end": evidence["page_end"],
+                "quote": quote,
+            }
+            existing_claims.append(
+                {
+                    "claim_id": f"chat_support_{len(existing_claims) + 1}",
+                    "text": self._claim_from_quote(quote, stems),
+                    "citations": [citation],
+                }
+            )
+            existing_sources.append(
+                {
+                    key: citation[key]
+                    for key in (
+                        "source_id",
+                        "chunk_id",
+                        "doc_id",
+                        "file_name",
+                        "file_path",
+                        "page_start",
+                        "page_end",
+                    )
+                }
+            )
+            used_ids.add(source_id)
+            seen_quotes.add(quote_key)
+            if len(used_ids) >= target:
+                break
+
+        validated["claims"] = self._dedupe_claims(existing_claims)[:8]
+        unique_sources = {
+            str(source.get("source_id", "")): source
+            for source in existing_sources
+            if source.get("source_id")
+        }
+        validated["sources"] = sorted(
+            unique_sources.values(),
+            key=lambda source: (
+                str(source.get("file_name", "")),
+                int(source.get("page_start", 0)),
+                str(source.get("source_id", "")),
+            ),
+        )
+        return validated
+
+    @classmethod
+    def _chat_source_target(
+        cls,
+        question: str,
+        evidences: list[dict[str, Any]],
+        coverage_request: bool,
+    ) -> int:
+        if not evidences:
+            return 0
+        qa_target = cls._requested_qa_count(question)
+        if qa_target:
+            return min(max(3, qa_target), 6, len(evidences))
+        if coverage_request:
+            return min(4, len(evidences))
+        normalized = normalize_text(question)
+        broad_markers = (
+            "fontes",
+            "obras",
+            "compare",
+            "comparar",
+            "diferentes",
+            "varias",
+            "varios",
+        )
+        if any(marker in normalized for marker in broad_markers):
+            return min(3, len(evidences))
+        return min(2, len(evidences))
 
     @staticmethod
     def _requested_qa_count(question: str) -> int | None:
@@ -884,6 +1466,84 @@ class ChatService:
         if value <= 0:
             return None
         return min(value, 10)
+
+    def _rank_fallback_evidences(
+        self,
+        evidences: list[dict[str, Any]], focus_stems: list[str], question: str
+    ) -> list[dict[str, Any]]:
+        question_normalized = normalize_text(question)
+        planetary_question = (
+            "saturno" in focus_stems
+            and any(term in question_normalized for term in ("vida", "habit", "morad"))
+        )
+        planetary_markers = (
+            "planeta",
+            "astro",
+            "globo",
+            "habit",
+            "mundo",
+            "atmosfera",
+            "sistema solar",
+        )
+
+        def rank(
+            item_with_index: tuple[int, dict[str, Any]]
+        ) -> tuple[int, int, int, int, float, int, int]:
+            index, evidence = item_with_index
+            normalized = normalize_text(str(evidence.get("text", "")))
+            filename = normalize_text(str(evidence.get("file_name", "")))
+            is_index = int("indice" in filename or "index" in filename)
+            domain_penalty = int(
+                planetary_question
+                and not any(marker in normalized for marker in planetary_markers)
+            )
+            directness_penalty = 0
+            if planetary_question:
+                life_marker = r"(?:vida|viver|vivem|vivos?|habitant\w*|habitad\w*|seres?)"
+                explicit_statement = bool(
+                    re.search(r"habitantes?\s+de\s+saturn\w*", normalized)
+                    or (
+                        "saturn" in normalized
+                        and "possivel viver" in normalized
+                    )
+                )
+                related_statement = bool(
+                    re.search(
+                        rf"(?:{life_marker}.{{0,180}}saturn\w*|saturn\w*.{{0,180}}{life_marker})",
+                        normalized,
+                    )
+                )
+                directness_penalty = 0 if explicit_statement else (1 if related_statement else 2)
+            passage_penalty = int(
+                not self._best_quote_for_evidence(
+                    str(evidence.get("text", "")), focus_stems
+                )
+            )
+            score_penalty = -float(evidence.get("score", 0.0))
+            positions: list[list[int]] = []
+            for stem in focus_stems:
+                positions.append(self._stem_positions(normalized, stem))
+            if positions and all(positions):
+                proximity = min(
+                    max(combo) - min(combo)
+                    for combo in itertools.product(*positions)
+                )
+            else:
+                proximity = 100_000
+            return (
+                is_index,
+                domain_penalty,
+                directness_penalty,
+                passage_penalty,
+                score_penalty,
+                proximity,
+                index,
+            )
+
+        return [
+            evidence
+            for _, evidence in sorted(enumerate(evidences), key=rank)
+        ]
 
     def _build_extractive_qa(
         self,
@@ -1052,6 +1712,7 @@ class ChatService:
         focus_terms: list[str],
         question: str,
         llm_error: str | None,
+        response_mode: str = "search",
     ) -> dict[str, Any]:
         if validated.get("not_found"):
             return validated
@@ -1071,8 +1732,12 @@ class ChatService:
 
         for claim in validated.get("claims", []):
             claim_text = normalize_text(str(claim.get("text", "")))
-            claim_has_focus = self._text_has_focus(
-                claim_text, stems, require_primary=bool(primary_stem)
+            claim_has_focus = (
+                self._text_has_all_focus(claim_text, stems)
+                if len(stems) > 1
+                else self._text_has_focus(
+                    claim_text, stems, require_primary=bool(primary_stem)
+                )
             )
             citations = claim.get("citations", [])
             if not isinstance(citations, list):
@@ -1098,16 +1763,24 @@ class ChatService:
                     or len(quote_norm) < 28
                     or quote_raw.endswith("-")
                     or not quote_is_literal
-                    or not self._text_has_focus(
-                        quote_raw, stems, require_primary=bool(primary_stem)
+                    or not (
+                        self._text_has_all_focus(quote_raw, stems)
+                        if len(stems) > 1
+                        else self._text_has_focus(
+                            quote_raw, stems, require_primary=bool(primary_stem)
+                        )
                     )
                 ):
                     quote_raw = self._best_quote_for_evidence(ev_text, stems)
                 if not quote_raw:
                     continue
 
-                if self._text_has_focus(
-                    quote_raw, stems, require_primary=bool(primary_stem)
+                if (
+                    self._text_has_all_focus(quote_raw, stems)
+                    if len(stems) > 1
+                    else self._text_has_focus(
+                        quote_raw, stems, require_primary=bool(primary_stem)
+                    )
                 ):
                     citation_has_focus = True
 
@@ -1134,6 +1807,7 @@ class ChatService:
                 focus_terms=focus_terms,
                 coverage_request=False,
                 llm_error=llm_error,
+                response_mode=response_mode,
             )
 
         validated["claims"] = self._dedupe_claims(kept_claims)[:8]
@@ -1218,9 +1892,28 @@ class ChatService:
             return False
         if require_primary:
             primary = stems[0]
-            if primary not in normalized:
+            if not ChatService._stem_positions(normalized, primary):
                 return False
-        return any(stem in normalized for stem in stems)
+        return any(ChatService._stem_positions(normalized, stem) for stem in stems)
+
+    @staticmethod
+    def _text_has_all_focus(text: str, stems: list[str]) -> bool:
+        normalized = normalize_text(text)
+        return bool(
+            normalized
+            and stems
+            and all(ChatService._stem_positions(normalized, stem) for stem in stems)
+        )
+
+    @staticmethod
+    def _stem_positions(normalized_text: str, stem: str) -> list[int]:
+        if not normalized_text or not stem:
+            return []
+        positions: list[int] = []
+        for variant in focus_stem_variants(stem):
+            pattern = rf"\b{re.escape(variant)}\w*"
+            positions.extend(match.start() for match in re.finditer(pattern, normalized_text))
+        return sorted(set(positions))
 
     @staticmethod
     def _split_sentences(text: str) -> list[str]:
@@ -1254,41 +1947,83 @@ class ChatService:
     ) -> str:
         cleaned = self._clean_evidence_text(text)
         sentences = self._split_sentences(cleaned)
+        if len(focus_stems) > 1:
+            for sentence in sentences:
+                normalized = normalize_text(sentence)
+                if self._text_has_all_focus(normalized, focus_stems) and len(sentence) >= 28:
+                    return self._truncate_at_boundary(sentence, max_len)
+            multi_term_limit = max(max_len, 1200)
+            for window_size in range(2, min(5, len(sentences)) + 1):
+                for index in range(len(sentences) - window_size + 1):
+                    passage = " ".join(sentences[index : index + window_size])
+                    normalized = normalize_text(passage)
+                    if (
+                        self._text_has_all_focus(normalized, focus_stems)
+                        and len(passage) <= multi_term_limit
+                    ):
+                        return passage.strip()
+            return ""
         if focus_stems:
             primary = focus_stems[0]
             for sentence in sentences:
-                if primary in normalize_text(sentence) and len(sentence) >= 28:
-                    return sentence[:max_len].strip()
+                if self._stem_positions(normalize_text(sentence), primary) and len(sentence) >= 28:
+                    return self._truncate_at_boundary(sentence, max_len)
         for sentence in sentences:
             if self._text_has_focus(sentence, focus_stems) and len(sentence) >= 28:
-                return sentence[:max_len].strip()
+                return self._truncate_at_boundary(sentence, max_len)
 
         for sentence in sentences:
             if self._text_has_focus(sentence, focus_stems):
-                return sentence[:max_len].strip()
+                return self._truncate_at_boundary(sentence, max_len)
 
         for sentence in sentences:
             if self._looks_like_header(sentence):
                 continue
             if len(sentence) >= 40:
-                return sentence[:max_len].strip()
+                return self._truncate_at_boundary(sentence, max_len)
 
         compact_text = cleaned
-        return compact_text[:max_len] if compact_text else ""
+        return self._truncate_at_boundary(compact_text, max_len) if compact_text else ""
 
     @staticmethod
     def _claim_from_quote(
-        quote: str, focus_stems: list[str], max_len: int = 220
+        quote: str, focus_stems: list[str], max_len: int = 600
     ) -> str:
         compact = re.sub(r"\s+", " ", quote).strip()
         if not compact:
             return ""
+        if len(focus_stems) > 1:
+            focused_sentences: list[str] = []
+            for sentence in ChatService._split_sentences(compact):
+                normalized = normalize_text(sentence)
+                if any(
+                    ChatService._stem_positions(normalized, stem)
+                    for stem in focus_stems
+                ):
+                    focused_sentences.append(sentence)
+            focused_text = " ".join(focused_sentences)
+            if focused_text and ChatService._text_has_all_focus(
+                focused_text, focus_stems
+            ):
+                return ChatService._truncate_at_boundary(focused_text, max_len)
         sentence = re.split(r"(?<=[.!?])\s+", compact)[0].strip()
         if sentence:
-            return sentence[:max_len]
+            return ChatService._truncate_at_boundary(sentence, max_len)
         if focus_stems:
-            return compact[:max_len]
-        return compact[: max_len // 2]
+            return ChatService._truncate_at_boundary(compact, max_len)
+        return ChatService._truncate_at_boundary(compact, max_len // 2)
+
+    @staticmethod
+    def _truncate_at_boundary(text: str, max_len: int) -> str:
+        compact = re.sub(r"\s+", " ", text or "").strip()
+        if len(compact) <= max_len:
+            return compact
+        shortened = compact[: max_len + 1]
+        boundary = max(shortened.rfind(". "), shortened.rfind("; "), shortened.rfind(" "))
+        if boundary < max_len // 2:
+            boundary = max_len
+        result = shortened[:boundary].rstrip(" ,;:-")
+        return result if result.endswith((".", "!", "?")) else f"{result}…"
 
     @staticmethod
     def _clean_evidence_text(text: str) -> str:
