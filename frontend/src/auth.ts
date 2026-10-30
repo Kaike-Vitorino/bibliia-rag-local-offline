@@ -11,6 +11,8 @@ export type AuthConfig = {
   publishable_key: string;
   email_suffix: string;
   signup_enabled: boolean;
+  upload_mode?: "direct" | "multipart";
+  upload_max_bytes?: number;
 };
 
 export type AuthSession = {
@@ -41,6 +43,13 @@ type SupabaseSessionResponse = {
 let authConfig: AuthConfig | null = null;
 let currentSession: AuthSession | null = null;
 let refreshPromise: Promise<AuthSession | null> | null = null;
+let sessionRevision = 0;
+
+class AuthRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
 
 function readStoredSession(): AuthSession | null {
   try {
@@ -64,6 +73,7 @@ function readStoredSession(): AuthSession | null {
 
 function saveSession(session: AuthSession | null): void {
   currentSession = session;
+  sessionRevision += 1;
   try {
     if (session) {
       localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
@@ -105,9 +115,15 @@ async function authRequest(
   const body = await response.json().catch(() => ({})) as SupabaseSessionResponse;
   if (!response.ok) {
     if (response.status === 400 || response.status === 401) {
-      throw new Error("Usuario ou senha incorretos.");
+      throw new AuthRequestError(
+        grantType === "password" ? "Usuario ou senha incorretos." : "Sua sessao expirou. Entre novamente.",
+        response.status
+      );
     }
-    throw new Error(body.error_description || body.msg || "Nao foi possivel entrar. Tente novamente.");
+    throw new AuthRequestError(
+      body.error_description || body.msg || "Nao foi possivel entrar. Tente novamente.",
+      response.status
+    );
   }
   return body;
 }
@@ -125,15 +141,30 @@ export async function loadAuthConfig(): Promise<AuthConfig> {
 }
 
 async function refreshSession(config: AuthConfig, session: AuthSession): Promise<AuthSession | null> {
-  try {
-    const body = await authRequest(config, "refresh_token", { refresh_token: session.refreshToken });
-    const refreshed = normalizeSession(body, session.username);
-    saveSession(refreshed);
-    return refreshed;
-  } catch {
-    saveSession(null);
-    return null;
-  }
+  if (refreshPromise) return refreshPromise;
+  const revision = sessionRevision;
+  refreshPromise = (async () => {
+    try {
+      const body = await authRequest(config, "refresh_token", { refresh_token: session.refreshToken });
+      // A resposta de uma renovacao antiga nao pode desfazer um logout ou outro login.
+      if (revision !== sessionRevision) return currentSession;
+      const refreshed = normalizeSession(body, session.username);
+      saveSession(refreshed);
+      return refreshed;
+    } catch (error) {
+      if (revision !== sessionRevision) return currentSession;
+      if (error instanceof AuthRequestError && [400, 401, 403].includes(error.status)) {
+        expireSession();
+        return null;
+      }
+      // Uma falha de rede/servidor nao invalida o refresh token persistido.
+      if (session.expiresAt > Math.floor(Date.now() / 1000)) return session;
+      throw new Error("Nao foi possivel renovar a sessao. Verifique sua conexao e tente novamente.");
+    }
+  })().finally(() => {
+    refreshPromise = null;
+  });
+  return refreshPromise;
 }
 
 export async function initializeAuth(): Promise<AuthState> {
@@ -142,7 +173,7 @@ export async function initializeAuth(): Promise<AuthState> {
     saveSession(null);
     return { config, session: null };
   }
-  const stored = readStoredSession();
+  const stored = currentSession ?? readStoredSession();
   if (!stored) return { config, session: null };
   currentSession = stored;
   if (stored.expiresAt > Math.floor(Date.now() / 1000) + EXPIRY_MARGIN_SECONDS) {
@@ -172,12 +203,7 @@ export async function getValidAccessToken(): Promise<string | null> {
     return currentSession.accessToken;
   }
   const config = await loadAuthConfig();
-  if (!refreshPromise) {
-    refreshPromise = refreshSession(config, currentSession).finally(() => {
-      refreshPromise = null;
-    });
-  }
-  return (await refreshPromise)?.accessToken ?? null;
+  return (await refreshSession(config, currentSession))?.accessToken ?? null;
 }
 
 export function expireSession(): void {
