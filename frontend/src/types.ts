@@ -41,9 +41,13 @@ export type AllReference = SourceUsed & {
 export type ChatResponse = {
   conversation_id: string;
   question: string;
+  generation_id?: string | null;
+  user_message_id?: string | null;
+  mode?: "search" | "chat";
   searched_terms: string[];
   not_found: boolean;
   message?: string | null;
+  answer?: string;
   synopsis: string;
   key_points: string[];
   suggested_qa: QASuggestion[];
@@ -55,6 +59,9 @@ export type ChatResponse = {
 export type ChatRequest = {
   conversation_id?: string;
   question: string;
+  mode?: "search" | "chat";
+  generation_id?: string;
+  message_id?: string;
 };
 
 export type ChatCreateRequest = {
@@ -106,6 +113,7 @@ export type IngestStatusResponse = {
   status: string;
   docs_path: string;
   progress: {
+    phase?: string;
     files_total?: number;
     files_done?: number;
     pages_done?: number;
