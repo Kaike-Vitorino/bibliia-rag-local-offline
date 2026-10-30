@@ -5,10 +5,10 @@ import logging
 import re
 from typing import Any
 
-import requests
-
 from app.config import Settings
+from app.providers.llm import LLMProvider, create_llm_provider
 from app.services.cache import TTLCache
+from app.services.cancellation import CancellationToken, GenerationCancelled
 from app.services.text_utils import STOPWORDS_PT, normalize_text
 
 logger = logging.getLogger(__name__)
@@ -30,9 +30,9 @@ Regras:
 
 
 class QueryPlanner:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, provider: LLMProvider | None = None):
         self.settings = settings
-        self.base_url = settings.ollama_base_url
+        self.provider = provider or create_llm_provider(settings)
         self.model = settings.query_planner_model
         self.timeout = settings.query_planner_timeout
         self.enabled = settings.query_planner_enabled
@@ -41,7 +41,11 @@ class QueryPlanner:
             ttl_seconds=settings.cache_ttl_seconds,
         )
 
-    def plan(self, question: str) -> list[str]:
+    def plan(
+        self, question: str, cancellation_token: CancellationToken | None = None
+    ) -> list[str]:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         normalized_question = normalize_text(question)
         if not self.enabled or not normalized_question:
             return []
@@ -55,26 +59,33 @@ class QueryPlanner:
         if cached is not None:
             return cached
 
-        terms = self._call_planner(question, allowed_tokens=allowed_tokens)
+        terms = self._call_planner(
+            question,
+            allowed_tokens=allowed_tokens,
+            cancellation_token=cancellation_token,
+        )
         if not terms:
             terms = self._fallback_terms(normalized_question)
         self._cache.set(cache_key, terms)
         return terms
 
-    def _call_planner(self, question: str, allowed_tokens: set[str]) -> list[str]:
-        payload = {
-            "model": self.model,
-            "system": PLANNER_SYSTEM_PROMPT,
-            "prompt": f"Pergunta:\n{question}\n\nRetorne apenas JSON.",
-            "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.0, "num_ctx": min(self.settings.num_ctx, 4096)},
-        }
+    def _call_planner(
+        self,
+        question: str,
+        allowed_tokens: set[str],
+        cancellation_token: CancellationToken | None = None,
+    ) -> list[str]:
         try:
-            response = requests.post(f"{self.base_url}/api/generate", json=payload, timeout=self.timeout)
-            response.raise_for_status()
-            raw = response.json().get("response", "")
-            data = self._parse_json(raw)
+            result = self.provider.generate(
+                system=PLANNER_SYSTEM_PROMPT,
+                prompt=f"Pergunta:\n{question}\n\nRetorne apenas JSON.",
+                temperature=0.0,
+                max_context_tokens=min(self.settings.num_ctx, 4096),
+                json_mode=True,
+                model=self.model,
+                cancellation_token=cancellation_token,
+            )
+            data = self._parse_json(result.text)
             if not isinstance(data, dict):
                 return []
             focus = data.get("focus_terms", [])
@@ -85,6 +96,8 @@ class QueryPlanner:
             if isinstance(alternates, list):
                 combined.extend([str(item) for item in alternates])
             return self._sanitize_terms(combined, allowed_tokens=allowed_tokens)
+        except GenerationCancelled:
+            raise
         except Exception as exc:
             logger.warning("Query planner LLM failed; falling back to heuristic extraction: %s", exc)
             return []

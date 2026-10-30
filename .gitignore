@@ -10,11 +10,16 @@ __pycache__/
 .venv/
 venv/
 .env
+.vercel/
+backups/
+data/cloud-admin-*.txt
+supabase/.temp/
 
 # Runtime data
 data/
 logs/
 .ingest_state.json
+.cloud_reindex_state.json
 
 # Documents and local content
 docs/*.pdf
@@ -35,3 +40,10 @@ frontend/*.tsbuildinfo
 Thumbs.db
 .vscode/
 .idea/
+
+.vercel
+.env*
+
+# Local knowledge graph and browser inspection artifacts
+graphify-out/
+output/playwright/

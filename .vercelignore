@@ -1,0 +1,13 @@
+.claude/
+.claude-flow/
+.env
+.env.*
+graphify-out/
+spec.md
+data/
+docs/
+backups/
+tests/
+benchmarks/
+scripts/
+supabase/

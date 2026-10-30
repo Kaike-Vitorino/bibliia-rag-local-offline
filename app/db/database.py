@@ -7,6 +7,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
+import numpy as np
+
+from app.providers.embeddings.base import EmbeddingProfile, EmbeddingProfileMismatch
+
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -51,12 +55,26 @@ CREATE INDEX IF NOT EXISTS idx_pages_doc_page ON pages(doc_id, page_number);
 CREATE INDEX IF NOT EXISTS idx_chunks_doc_page ON chunks(doc_id, page_start, page_end);
 CREATE INDEX IF NOT EXISTS idx_chunks_chunk_id ON chunks(chunk_id);
 
+CREATE TABLE IF NOT EXISTS embedding_profiles (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dimensions INTEGER NOT NULL,
+    document_instruction TEXT NOT NULL DEFAULT '',
+    query_instruction TEXT NOT NULL DEFAULT '',
+    config_hash TEXT NOT NULL UNIQUE,
+    active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS embeddings (
     chunk_id TEXT PRIMARY KEY,
+    profile_id TEXT,
     dim INTEGER NOT NULL,
     vector BLOB NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(chunk_id) REFERENCES chunks(chunk_id) ON DELETE CASCADE
+    FOREIGN KEY(chunk_id) REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+    FOREIGN KEY(profile_id) REFERENCES embedding_profiles(id)
 );
 
 CREATE TABLE IF NOT EXISTS ingest_jobs (
@@ -87,6 +105,18 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages(conversation_id, created_at);
 
+CREATE TABLE IF NOT EXISTS chat_generations (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_chat_generations_conversation_status
+ON chat_generations(conversation_id, status, updated_at);
+
 CREATE TABLE IF NOT EXISTS retrieval_logs (
     id TEXT PRIMARY KEY,
     conversation_id TEXT,
@@ -95,6 +125,28 @@ CREATE TABLE IF NOT EXISTS retrieval_logs (
     selected_evidence_json TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS usage_metrics (
+    id TEXT PRIMARY KEY,
+    user_id TEXT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    input_units INTEGER NOT NULL DEFAULT 0,
+    output_units INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS rate_limit_events (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_rate_limit_events_user_action_created
+ON rate_limit_events(user_id, action, created_at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     text,
@@ -113,6 +165,10 @@ class Database:
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.init_schema()
+
+    @property
+    def is_cloud(self) -> bool:
+        return False
 
     def init_schema(self) -> None:
         with self._lock:
@@ -151,6 +207,20 @@ class Database:
                 SET updated_at = COALESCE(updated_at, created_at, CURRENT_TIMESTAMP)
                 """
             )
+
+        if not self._column_exists("conversations", "user_id"):
+            self.conn.execute(
+                "ALTER TABLE conversations ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local'"
+            )
+
+        if not self._column_exists("ingest_jobs", "requested_by"):
+            self.conn.execute("ALTER TABLE ingest_jobs ADD COLUMN requested_by TEXT")
+
+        if not self._column_exists("docs", "uploaded_by"):
+            self.conn.execute("ALTER TABLE docs ADD COLUMN uploaded_by TEXT")
+
+        if not self._column_exists("embeddings", "profile_id"):
+            self.conn.execute("ALTER TABLE embeddings ADD COLUMN profile_id TEXT")
 
     def _column_exists(self, table_name: str, column_name: str) -> bool:
         cursor = self.conn.execute(f"PRAGMA table_info({table_name})")
@@ -202,20 +272,110 @@ class Database:
         errors: list[str] | None = None,
         started_at: str | None = None,
         finished_at: str | None = None,
+        requested_by: str | None = None,
     ) -> None:
         progress_json = json.dumps(progress or {}, ensure_ascii=False)
         errors_json = json.dumps(errors or [], ensure_ascii=False)
         self.execute(
             """
-            INSERT INTO ingest_jobs(id, status, docs_path, progress_json, errors_json, started_at, finished_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO ingest_jobs(id, status, docs_path, progress_json, errors_json, started_at, finished_at, requested_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status=excluded.status,
                 docs_path=excluded.docs_path,
                 progress_json=excluded.progress_json,
                 errors_json=excluded.errors_json,
                 started_at=COALESCE(excluded.started_at, ingest_jobs.started_at),
-                finished_at=excluded.finished_at
+                finished_at=excluded.finished_at,
+                requested_by=COALESCE(excluded.requested_by, ingest_jobs.requested_by)
             """,
-            [job_id, status, docs_path, progress_json, errors_json, started_at, finished_at],
+            [
+                job_id,
+                status,
+                docs_path,
+                progress_json,
+                errors_json,
+                started_at,
+                finished_at,
+                requested_by,
+            ],
         )
+
+    def configure_embedding_profile(
+        self, profile: EmbeddingProfile, *, allow_reindex: bool = False
+    ) -> None:
+        active = self.fetchone(
+            "SELECT id, config_hash FROM embedding_profiles WHERE active = 1 LIMIT 1"
+        )
+        if active and str(active["config_hash"]) != profile.config_hash:
+            count_row = self.fetchone("SELECT count(*) AS n FROM embeddings")
+            embeddings_count = int(count_row["n"] or 0) if count_row else 0
+            if embeddings_count and not allow_reindex:
+                raise EmbeddingProfileMismatch(
+                    "The configured embedding profile differs from the indexed profile. Run a full reindex; vectors will never be truncated or padded."
+                )
+            with self.transaction() as cursor:
+                if allow_reindex:
+                    cursor.execute("DELETE FROM embeddings")
+                cursor.execute("UPDATE embedding_profiles SET active = 0")
+
+        self.execute(
+            """
+            INSERT INTO embedding_profiles(
+                id, provider, model, dimensions, document_instruction,
+                query_instruction, config_hash, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            ON CONFLICT(id) DO UPDATE SET active = 1
+            """,
+            [
+                profile.id,
+                profile.provider,
+                profile.model,
+                profile.dimensions,
+                profile.document_instruction,
+                profile.query_instruction,
+                profile.config_hash,
+            ],
+        )
+        self.execute(
+            "UPDATE embeddings SET profile_id = ? WHERE profile_id IS NULL AND dim = ?",
+            [profile.id, profile.dimensions],
+        )
+
+    def get_active_embedding_profile(self) -> dict[str, Any] | None:
+        row = self.fetchone(
+            """
+            SELECT id, provider, model, dimensions, document_instruction,
+                   query_instruction, config_hash, active, created_at
+            FROM embedding_profiles WHERE active = 1 LIMIT 1
+            """
+        )
+        return dict(row) if row else None
+
+    def replace_embeddings_for_doc(
+        self,
+        doc_id: str,
+        profile: EmbeddingProfile,
+        rows: list[tuple[str, np.ndarray]],
+    ) -> None:
+        with self.transaction() as cursor:
+            cursor.execute(
+                "DELETE FROM embeddings WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id = ?)",
+                [doc_id],
+            )
+            cursor.executemany(
+                "INSERT INTO embeddings(chunk_id, profile_id, dim, vector) VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        chunk_id,
+                        profile.id,
+                        profile.dimensions,
+                        np.asarray(vector, dtype=np.float32).tobytes(),
+                    )
+                    for chunk_id, vector in rows
+                ],
+            )
+
+    def health(self) -> dict[str, Any]:
+        row = self.fetchone("SELECT 1 AS ok")
+        return {"ok": bool(row and row["ok"] == 1), "backend": "sqlite"}

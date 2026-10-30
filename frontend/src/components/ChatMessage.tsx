@@ -1,5 +1,8 @@
 import SourceChip, { type SourceLike } from "./SourceChip";
 import type { ChatResponse, Citation, SourceUsed } from "../types";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { memo, useState } from "react";
 
 type ChatMessageProps = {
   response: ChatResponse;
@@ -37,6 +40,9 @@ function buildResponseCopyText(response: ChatResponse): string {
   }
 
   const sections: string[] = [];
+  if (response.mode === "chat" && (response.answer || response.synopsis)) {
+    return response.answer || response.synopsis;
+  }
   sections.push(`Synopsis:\n${response.synopsis || "-"}`);
   if (response.key_points.length) {
     sections.push(`Key Points:\n${response.key_points.map((item) => `- ${item}`).join("\n")}`);
@@ -96,7 +102,16 @@ function buildOrderedSources(response: ChatResponse): SourceLike[] {
   return ordered;
 }
 
-export default function ChatMessage({ response, onOpenSource }: ChatMessageProps) {
+function ChatMessage({ response, onOpenSource }: ChatMessageProps) {
+  const [copyStatus, setCopyStatus] = useState("");
+  async function handleCopy(text: string) {
+    try {
+      await copyToClipboard(text);
+      setCopyStatus("Copiado.");
+    } catch {
+      setCopyStatus("Não foi possível copiar. Selecione o texto e copie pelo navegador.");
+    }
+  }
   const allCitations = response.claims.flatMap((claim) => claim.citations);
   const directQuotes = dedupeQuotes(allCitations).filter((citation) => citation.quote.trim().length > 0);
   const allReferences = dedupeSources((response.all_references ?? response.sources) as SourceUsed[]);
@@ -110,7 +125,7 @@ export default function ChatMessage({ response, onOpenSource }: ChatMessageProps
           type="button"
           className="small-action"
           onClick={() => {
-            void copyToClipboard(buildResponseCopyText(response));
+            void handleCopy(buildResponseCopyText(response));
           }}
         >
           Copiar resposta
@@ -119,12 +134,14 @@ export default function ChatMessage({ response, onOpenSource }: ChatMessageProps
           type="button"
           className="small-action"
           onClick={() => {
-            void copyToClipboard(buildCitationsCopyText(response));
+            void handleCopy(buildCitationsCopyText(response));
           }}
         >
-          Copiar citacoes
+          Copiar citações
         </button>
       </div>
+
+      {copyStatus ? <p className="meta-line" role="status">{copyStatus}</p> : null}
 
       {response.not_found ? (
         <section className="not-found-box">
@@ -136,15 +153,60 @@ export default function ChatMessage({ response, onOpenSource }: ChatMessageProps
             </p>
           )}
         </section>
+      ) : response.mode === "chat" ? (
+        <>
+          <section className="chat-answer" aria-label="Resposta">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              {response.answer || response.synopsis || "Sem resposta retornada."}
+            </ReactMarkdown>
+          </section>
+
+          {response.sources.length ? (
+            <section className="chat-answer-sources">
+              <h3>Fontes</h3>
+              <div className="chips-row">
+                {response.sources.map((source) => (
+                  <SourceChip
+                    key={source.source_id}
+                    source={withHighlightQuery(source, response)}
+                    onClick={(clickedSource) => onOpenSource(clickedSource, orderedSources)}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {response.claims.length ? (
+            <details className="chat-evidence-details">
+              <summary>Ver evidencias e citacoes</summary>
+              <div className="claims-list">
+                {response.claims.map((claim) => (
+                  <article key={claim.claim_id || claim.text} className="claim-item">
+                    <p>{claim.text}</p>
+                    <div className="chips-row">
+                      {claim.citations.map((citation) => (
+                        <SourceChip
+                          key={`${claim.claim_id}-${citation.source_id}`}
+                          source={withHighlightQuery(citation, response)}
+                          onClick={(source) => onOpenSource(source, orderedSources)}
+                        />
+                      ))}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </details>
+          ) : null}
+        </>
       ) : (
         <>
           <section>
-            <h3>Synopsis</h3>
+            <h3>Resumo</h3>
             <p>{response.synopsis || "Sem sinopse retornada."}</p>
           </section>
 
           <section>
-            <h3>Key Points</h3>
+            <h3>Pontos principais</h3>
             {response.key_points.length ? (
               <ul className="flat-list">
                 {response.key_points.map((point, index) => (
@@ -157,7 +219,7 @@ export default function ChatMessage({ response, onOpenSource }: ChatMessageProps
           </section>
 
           <section>
-            <h3>Q&A Suggestions</h3>
+            <h3>Perguntas e respostas</h3>
             {response.suggested_qa.length ? (
               <div className="qa-list">
                 {response.suggested_qa.map((item, index) => (
@@ -182,7 +244,7 @@ export default function ChatMessage({ response, onOpenSource }: ChatMessageProps
           </section>
 
           <section>
-            <h3>Direct Quotes</h3>
+            <h3>Citações diretas</h3>
             {directQuotes.length ? (
               <div className="quotes-list">
                 {directQuotes.map((citation, index) => (
@@ -203,7 +265,7 @@ export default function ChatMessage({ response, onOpenSource }: ChatMessageProps
           </section>
 
           <section>
-            <h3>Claims</h3>
+            <h3>Afirmações e evidências</h3>
             {response.claims.length ? (
               <div className="claims-list">
                 {response.claims.map((claim) => (
@@ -269,3 +331,5 @@ export default function ChatMessage({ response, onOpenSource }: ChatMessageProps
     </div>
   );
 }
+
+export default memo(ChatMessage);

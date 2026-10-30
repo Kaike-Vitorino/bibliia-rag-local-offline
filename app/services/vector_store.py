@@ -4,8 +4,8 @@ import json
 import logging
 import threading
 from pathlib import Path
+from typing import Any, Protocol
 
-import faiss
 import numpy as np
 
 from app.config import Settings
@@ -14,17 +14,27 @@ from app.db.database import Database
 logger = logging.getLogger(__name__)
 
 
-class VectorStore:
+class VectorStoreLike(Protocol):
+    def load(self) -> bool: ...
+
+    def rebuild_from_db(self, db: Any) -> None: ...
+
+    def search(self, query_vector: np.ndarray, top_n: int) -> list[tuple[str, float]]: ...
+
+
+class FaissVectorStore:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.index_path: Path = settings.faiss_index_path
         self.map_path: Path = settings.faiss_map_path
         self._lock = threading.RLock()
-        self._index: faiss.Index | None = None
+        self._index: Any | None = None
         self._chunk_ids: list[str] = []
         self._dim = 0
 
     def load(self) -> bool:
+        import faiss
+
         with self._lock:
             if not self.index_path.exists() or not self.map_path.exists():
                 return False
@@ -35,7 +45,17 @@ class VectorStore:
             return True
 
     def rebuild_from_db(self, db: Database) -> None:
-        rows = db.fetchall("SELECT chunk_id, vector FROM embeddings ORDER BY chunk_id")
+        import faiss
+
+        rows = db.fetchall(
+            """
+            SELECT e.chunk_id, e.vector
+            FROM embeddings e
+            JOIN embedding_profiles p ON p.id = e.profile_id
+            WHERE p.active = 1
+            ORDER BY e.chunk_id
+            """
+        )
         with self._lock:
             if not rows:
                 self._index = None
@@ -67,6 +87,8 @@ class VectorStore:
             logger.info("Rebuilt FAISS index with %s vectors.", len(chunk_ids))
 
     def search(self, query_vector: np.ndarray, top_n: int) -> list[tuple[str, float]]:
+        import faiss
+
         with self._lock:
             if self._index is None or not self._chunk_ids:
                 return []
@@ -87,3 +109,30 @@ class VectorStore:
                 results.append((self._chunk_ids[idx], float(score)))
             return results
 
+
+class PgVectorStore:
+    def __init__(self, settings: Settings, db: Any, profile_id: str):
+        self.settings = settings
+        self.db = db
+        self.profile_id = profile_id
+
+    def load(self) -> bool:
+        return True
+
+    def rebuild_from_db(self, db: Any) -> None:
+        del db
+
+    def search(self, query_vector: np.ndarray, top_n: int) -> list[tuple[str, float]]:
+        return self.db.vector_search(query_vector, top_n, self.profile_id)
+
+
+def create_vector_store(
+    settings: Settings, db: Any, profile_id: str
+) -> VectorStoreLike:
+    if settings.is_cloud:
+        return PgVectorStore(settings, db, profile_id)
+    return FaissVectorStore(settings)
+
+
+# Backward-compatible local name for scripts importing VectorStore directly.
+VectorStore = FaissVectorStore

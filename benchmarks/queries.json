@@ -1,0 +1,10 @@
+[
+  {
+    "question": "O que os documentos explicam sobre o perispirito?",
+    "expected_terms": ["perispirito"]
+  },
+  {
+    "question": "Qual e a finalidade da reencarnacao?",
+    "expected_terms": ["reencarnacao"]
+  }
+]

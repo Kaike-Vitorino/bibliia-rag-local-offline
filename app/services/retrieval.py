@@ -1,25 +1,32 @@
 from __future__ import annotations
 
+import itertools
+import copy
+import hashlib
 import json
 import logging
-import sqlite3
 import re
+import sqlite3
+from contextvars import ContextVar
 from typing import Any
 
 from app.config import Settings
 from app.db.database import Database
 from app.services.cache import TTLCache
+from app.services.cancellation import CancellationToken
 from app.services.embedding import EmbeddingService
 from app.services.query_planner import QueryPlanner
 from app.services.text_utils import (
     STOPWORDS_PT,
     build_fts_query,
     expand_query_terms,
+    focus_stem_variants,
     normalize_text,
 )
 from app.services.vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
+_corpus_context: ContextVar[str] = ContextVar("retrieval_corpus", default="")
 
 
 class RetrievalService:
@@ -45,18 +52,56 @@ class RetrievalService:
             ttl_seconds=settings.cache_ttl_seconds,
         )
 
-    def retrieve(self, question: str, topk: int | None = None) -> dict[str, Any]:
+    def retrieve(
+        self,
+        question: str,
+        topk: int | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> dict[str, Any]:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
+        # Cache identity comes from shared data, so every Vercel instance notices
+        # uploads, deletions, enable/disable changes and embedding progress.
+        rows = self.db.fetchall(
+            """
+            SELECT d.id, d.sha256, d.is_enabled, e.embedding_count
+            FROM docs d
+            CROSS JOIN (SELECT count(*) AS embedding_count FROM embeddings) e
+            ORDER BY d.id
+            """
+        )
+        fingerprint = hashlib.sha256(json.dumps(
+            [(str(row["id"]), str(row["sha256"]), bool(row["is_enabled"]),
+              int(row["embedding_count"])) for row in rows],
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+        context = _corpus_context.set(fingerprint)
+        try:
+            return self._retrieve(question, topk, cancellation_token)
+        finally:
+            _corpus_context.reset(context)
+
+    def _retrieve(
+        self,
+        question: str,
+        topk: int | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> dict[str, Any]:
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         topk = topk or self.settings.topk
-        cache_key = f"retr::{normalize_text(question)}::{topk}"
+        cache_key = f"retr::{_corpus_context.get()}::{normalize_text(question)}::{topk}"
         cached = self._result_cache.get(cache_key)
         if cached is not None:
-            return cached
+            return copy.deepcopy(cached)
 
         coverage_request = self._wants_broad_coverage(question)
         heuristic_terms = expand_query_terms(question)
         planned_terms: list[str] = []
         if self.query_planner is not None:
-            planned_terms = self.query_planner.plan(question)
+            planned_terms = self.query_planner.plan(question, cancellation_token)
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         terms = planned_terms + [
             term for term in heuristic_terms if term not in planned_terms
         ]
@@ -65,18 +110,38 @@ class RetrievalService:
             terms = heuristic_terms
         focus_terms = self._determine_focus_terms(planned_terms, terms, question)
         fts_query = build_fts_query(terms, question)
-        lexical_candidates = self._lexical_search(fts_query, self.settings.lexical_topn)
+        lexical_candidates = self._lexical_search(
+            fts_query,
+            self.settings.lexical_topn,
+        )
         core_terms = self._select_core_terms(terms)
         if core_terms:
             core_query = build_fts_query(core_terms, question)
             core_candidates = self._lexical_search(
-                core_query, max(8, self.settings.lexical_topn // 2), lexical_boost=0.25
+                core_query,
+                max(8, self.settings.lexical_topn // 2),
+                lexical_boost=0.25,
+                query_text=" ".join(core_terms),
             )
             lexical_candidates.extend(core_candidates)
-        vector_candidates = self._vector_search(question, self.settings.vector_topn)
+        lexical_candidates.extend(
+            self._focused_cloud_search(focus_terms, terms, max(8, topk))
+        )
+        lexical_preview = self._merge_candidates(
+            lexical_candidates, [], focus_terms=focus_terms
+        )
+        if self._can_skip_cloud_vector_search(lexical_preview, focus_terms):
+            vector_candidates = []
+        else:
+            vector_candidates = self._vector_search(
+                question, self.settings.vector_topn, cancellation_token
+            )
+        if cancellation_token is not None:
+            cancellation_token.raise_if_cancelled()
         merged = self._merge_candidates(
             lexical_candidates, vector_candidates, focus_terms=focus_terms
         )
+        merged = self._expand_index_references(merged, focus_terms)
         final_chunks = self._select_final_chunks(
             merged, topk, coverage_request=coverage_request
         )
@@ -116,47 +181,65 @@ class RetrievalService:
             "evidences": evidences,
             "all_references": all_references,
             "candidates_count": len(merged),
+            "lexical_candidates_count": len(lexical_candidates),
+            "vector_candidates_count": len(vector_candidates),
+            "final_chunks_count": len(final_chunks),
         }
-        self._result_cache.set(cache_key, result)
+        self._result_cache.set(cache_key, copy.deepcopy(result))
         return result
 
     def _lexical_search(
-        self, fts_query: str, top_n: int, lexical_boost: float = 0.0
+        self,
+        fts_query: str,
+        top_n: int,
+        lexical_boost: float = 0.0,
+        query_text: str | None = None,
     ) -> list[dict[str, Any]]:
         if not fts_query.strip() or fts_query.strip() == '""':
             return []
         try:
-            rows = self.db.fetchall(
-                """
-                SELECT
-                    c.chunk_id,
-                    c.doc_id,
-                    c.page_start,
-                    c.page_end,
-                    c.text,
-                    c.offsets_json,
-                    d.file_name,
-                    d.file_path,
-                    bm25(chunks_fts) AS bm25_score
-                FROM chunks_fts
-                JOIN chunks c ON c.rowid = chunks_fts.rowid
-                JOIN docs d ON d.id = c.doc_id
-                WHERE chunks_fts MATCH ? AND d.is_enabled = 1
-                ORDER BY bm25_score
-                LIMIT ?
-                """,
-                [fts_query, top_n],
-            )
-        except sqlite3.OperationalError:
+            if getattr(self.db, "is_cloud", False):
+                # A busca ampla preserva o OR de ``build_fts_query``. A segunda
+                # passagem, de termos centrais, fornece ``query_text`` sem OR e
+                # usa o AND do ``websearch_to_tsquery`` para garantir precisao.
+                rows = self.db.lexical_search(query_text or fts_query, top_n)
+            else:
+                rows = self.db.fetchall(
+                    """
+                    SELECT
+                        c.chunk_id,
+                        c.doc_id,
+                        c.page_start,
+                        c.page_end,
+                        c.text,
+                        c.offsets_json,
+                        d.file_name,
+                        d.file_path,
+                        bm25(chunks_fts) AS bm25_score
+                    FROM chunks_fts
+                    JOIN chunks c ON c.chunk_id = chunks_fts.chunk_id
+                    JOIN docs d ON d.id = c.doc_id
+                    WHERE chunks_fts MATCH ? AND d.is_enabled = 1
+                    ORDER BY bm25_score
+                    LIMIT ?
+                    """,
+                    [fts_query, top_n],
+                )
+        except (sqlite3.OperationalError, ValueError):
             logger.warning("Invalid FTS query generated: %s", fts_query)
             return []
         results: list[dict[str, Any]] = []
         for rank, row in enumerate(rows):
             base_rank_score = 1.0 / (rank + 1)
-            bm25_score = (
-                float(row["bm25_score"]) if row["bm25_score"] is not None else 0.0
-            )
-            bm25_component = 1.0 / (1.0 + max(0.0, -bm25_score))
+            if getattr(self.db, "is_cloud", False):
+                bm25_component = max(0.0, float(row.get("lexical_rank") or 0.0))
+            else:
+                bm25_score = (
+                    float(row["bm25_score"])
+                    if row["bm25_score"] is not None
+                    else 0.0
+                )
+                bm25_component = 1.0 / (1.0 + max(0.0, -bm25_score))
             lexical_score = max(base_rank_score, bm25_component) + lexical_boost
             results.append(
                 {
@@ -174,8 +257,13 @@ class RetrievalService:
             )
         return results
 
-    def _vector_search(self, question: str, top_n: int) -> list[dict[str, Any]]:
-        vector = self.embedding_service.embed_query(question)
+    def _vector_search(
+        self,
+        question: str,
+        top_n: int,
+        cancellation_token: CancellationToken | None = None,
+    ) -> list[dict[str, Any]]:
+        vector = self.embedding_service.embed_query(question, cancellation_token)
         matches = self.vector_store.search(vector, top_n)
         if not matches:
             return []
@@ -194,7 +282,7 @@ class RetrievalService:
                 d.file_path
             FROM chunks c
             JOIN docs d ON d.id = c.doc_id
-            WHERE c.chunk_id IN ({placeholders}) AND d.is_enabled = 1
+            WHERE c.chunk_id IN ({placeholders}) AND d.is_enabled
             """,
             chunk_ids,
         )
@@ -220,6 +308,74 @@ class RetrievalService:
                 }
             )
         return results
+
+    def _focused_cloud_search(
+        self,
+        focus_terms: list[str],
+        expanded_terms: list[str],
+        top_n: int,
+    ) -> list[dict[str, Any]]:
+        search = getattr(self.db, "lexical_search_focused", None)
+        if not getattr(self.db, "is_cloud", False) or not callable(search):
+            return []
+        if len(focus_terms) < 2:
+            return []
+
+        anchor = min(focus_terms, key=self._term_doc_freq)
+        normalized_anchor = normalize_text(anchor)
+        companions = [
+            term
+            for term in expanded_terms
+            if term != anchor
+            and normalized_anchor not in normalize_text(term).split()
+            and " " not in term
+        ][:8]
+        if not companions:
+            companions = [term for term in focus_terms if term != anchor]
+        companion_query = " OR ".join(f'"{term}"' for term in companions)
+        try:
+            rows = search(anchor, companion_query, top_n)
+        except Exception as exc:
+            logger.warning("Focused cloud lexical search failed: %s", exc)
+            return []
+
+        results: list[dict[str, Any]] = []
+        for rank, row in enumerate(rows):
+            lexical_rank = max(0.0, float(row.get("lexical_rank") or 0.0))
+            results.append(
+                {
+                    "chunk_id": row["chunk_id"],
+                    "doc_id": row["doc_id"],
+                    "page_start": row["page_start"],
+                    "page_end": row["page_end"],
+                    "text": row["text"],
+                    "offsets": self._parse_offsets(row["offsets_json"]),
+                    "file_name": row["file_name"],
+                    "file_path": row["file_path"],
+                    "lexical_score": max(1.0 / (rank + 1), lexical_rank) + 0.35,
+                    "vector_score": 0.0,
+                }
+            )
+        return results
+
+    def _can_skip_cloud_vector_search(
+        self,
+        lexical_candidates: list[dict[str, Any]],
+        focus_terms: list[str],
+    ) -> bool:
+        """Avoid a slow remote embedding call when lexical proof is sufficient."""
+        if not getattr(self.db, "is_cloud", False) or len(focus_terms) < 2:
+            return False
+        strong = [
+            item
+            for item in lexical_candidates
+            if item.get("focus_match")
+            and float(item.get("score", 0.0)) >= 0.7
+            and not self._is_index_like(
+                str(item.get("text", "")), str(item.get("file_name", ""))
+            )
+        ]
+        return len(strong) >= 2
 
     def _merge_candidates(
         self,
@@ -247,7 +403,9 @@ class RetrievalService:
             score = 0.55 * float(candidate.get("lexical_score", 0.0)) + 0.45 * float(
                 candidate.get("vector_score", 0.0)
             )
-            if self._is_index_like(candidate.get("text", "")):
+            if self._is_index_like(
+                candidate.get("text", ""), candidate.get("file_name", "")
+            ):
                 score *= 0.3
             focus_signal = self._focus_signal(candidate.get("text", ""), focus_terms)
             focus_match = focus_signal["matched"]
@@ -258,6 +416,11 @@ class RetrievalService:
                     score += 0.22
                     score += 0.18 * float(focus_signal["density"])
                     score += 0.1 * float(focus_signal["earlyness"])
+                    score += 0.25 * float(focus_signal.get("cohesion", 0.0))
+                    if len(focus_terms) > 1:
+                        score -= 0.18 * (
+                            1.0 - float(focus_signal.get("cohesion", 0.0))
+                        )
                     if primary_match:
                         score += 0.12
                     else:
@@ -296,23 +459,30 @@ class RetrievalService:
         return selected
 
     def _term_doc_freq(self, term: str) -> int:
-        cache_key = f"df::{term}"
+        cache_key = f"df::{_corpus_context.get()}::{term}"
         cached = self._term_freq_cache.get(cache_key)
         if cached is not None:
             return cached
         query = f'"{term.replace(chr(34), " ")}"'
         try:
-            row = self.db.fetchone(
-                "SELECT count(*) AS n FROM chunks_fts WHERE chunks_fts MATCH ?", [query]
-            )
-            value = int(row["n"]) if row else 0
-        except sqlite3.OperationalError:
+            if getattr(self.db, "is_cloud", False):
+                value = int(self.db.term_doc_freq(term))
+            else:
+                row = self.db.fetchone(
+                    "SELECT count(*) AS n FROM chunks_fts WHERE chunks_fts MATCH ?",
+                    [query],
+                )
+                value = int(row["n"]) if row else 0
+        except (sqlite3.OperationalError, ValueError):
             value = 0
         self._term_freq_cache.set(cache_key, value)
         return value
 
     @staticmethod
-    def _is_index_like(text: str) -> bool:
+    def _is_index_like(text: str, file_name: str = "") -> bool:
+        normalized_name = normalize_text(file_name)
+        if "indice" in normalized_name or "index" in normalized_name:
+            return True
         if not text:
             return False
         head = normalize_text(text[:220])
@@ -323,6 +493,123 @@ class RetrievalService:
             or "index geral" in head
             or "indice geral" in head
         )
+
+    def _expand_index_references(
+        self,
+        merged: list[dict[str, Any]],
+        focus_terms: list[str],
+    ) -> list[dict[str, Any]]:
+        """Resolve referencias de indice para as paginas integrais apontadas.
+
+        O indice continua disponivel em ``all_references``, mas uma entrada como
+        ``mar. 1858, p. 109`` passa a trazer tambem os chunks da Revista daquele
+        ano. Isso evita que um verbete remissivo seja tratado como se fosse a
+        propria evidencia doutrinaria.
+        """
+        if not merged:
+            return []
+
+        reference_pattern = re.compile(
+            r"\b(?:jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)\.?\s*"
+            r"((?:18|19|20)\d{2})\s*,?\s*p\.\s*(\d{1,4})\b",
+            flags=re.IGNORECASE,
+        )
+        references: list[tuple[str, int, float]] = []
+        seen_references: set[tuple[str, int]] = set()
+        for item in merged:
+            if not self._is_index_like(
+                str(item.get("text", "")), str(item.get("file_name", ""))
+            ):
+                continue
+            for year, page_text in reference_pattern.findall(
+                str(item.get("text", ""))
+            ):
+                key = (year, int(page_text))
+                if key in seen_references:
+                    continue
+                seen_references.add(key)
+                references.append((year, key[1], float(item.get("score", 0.0))))
+                if len(references) >= 12:
+                    break
+            if len(references) >= 12:
+                break
+
+        if not references:
+            return merged
+
+        by_chunk_id = {
+            str(item.get("chunk_id", "")): item
+            for item in merged
+            if item.get("chunk_id")
+        }
+        clauses: list[str] = []
+        params: list[Any] = ["%indice%", "%index%"]
+        for year, printed_page, _index_score in references:
+            clauses.append(
+                "(lower(d.file_name) LIKE ? AND c.page_start BETWEEN ? AND ?)"
+            )
+            params.extend(
+                [f"%{year}%", max(1, printed_page - 1), printed_page + 2]
+            )
+        params.append(min(144, max(12, len(references) * 12)))
+        try:
+            rows = self.db.fetchall(
+                f"""
+                SELECT
+                    c.chunk_id, c.doc_id, c.page_start, c.page_end, c.text,
+                    c.offsets_json, d.file_name, d.file_path
+                FROM chunks c
+                JOIN docs d ON d.id = c.doc_id
+                WHERE d.is_enabled
+                  AND lower(d.file_name) NOT LIKE ?
+                  AND lower(d.file_name) NOT LIKE ?
+                  AND ({' OR '.join(clauses)})
+                ORDER BY c.page_start
+                LIMIT ?
+                """,
+                params,
+            )
+        except Exception as exc:
+            logger.warning("Could not resolve index references: %s", exc)
+            return merged
+
+        for row in rows:
+            chunk_id = str(row["chunk_id"])
+            if not chunk_id or chunk_id in by_chunk_id:
+                continue
+            text = str(row["text"] or "")
+            focus_signal = self._focus_signal(text, focus_terms)
+            if focus_terms and not focus_signal["matched"]:
+                continue
+            file_name = str(row["file_name"] or "")
+            page_start = int(row["page_start"])
+            matching_scores = [
+                score
+                for year, page, score in references
+                if year in file_name and max(1, page - 1) <= page_start <= page + 2
+            ]
+            index_score = max(matching_scores, default=0.0)
+            resolved = {
+                "chunk_id": chunk_id,
+                "doc_id": row["doc_id"],
+                "page_start": row["page_start"],
+                "page_end": row["page_end"],
+                "text": text,
+                "offsets": self._parse_offsets(row["offsets_json"]),
+                "file_name": row["file_name"],
+                "file_path": row["file_path"],
+                "lexical_score": 0.0,
+                "vector_score": 0.0,
+                "focus_match": bool(focus_signal["matched"]),
+                "score": max(index_score + 0.45, 0.85)
+                + 0.2 * float(focus_signal.get("cohesion", 0.0)),
+                "resolved_from_index": True,
+            }
+            by_chunk_id[chunk_id] = resolved
+
+        expanded = list(by_chunk_id.values())
+        expanded.sort(key=lambda item: float(item.get("score", 0.0)), reverse=True)
+        return expanded
 
     @staticmethod
     def _term_stems(terms: list[str]) -> list[str]:
@@ -411,6 +698,7 @@ class RetrievalService:
                 "primary_matched": False,
                 "density": 0.0,
                 "earlyness": 0.0,
+                "cohesion": 0.0,
             }
         stems = self._term_stems(focus_terms)
         if not stems:
@@ -419,10 +707,40 @@ class RetrievalService:
                 "primary_matched": False,
                 "density": 0.0,
                 "earlyness": 0.0,
+                "cohesion": 0.0,
             }
 
+        if "vida" in stems and any(stem.startswith("saturn") for stem in stems):
+            mythological_saturn = (
+                "saturno o deus" in normalized
+                or "saturno era outrora" in normalized
+                or "personificacao do tempo" in normalized
+            )
+            planetary_context = any(
+                marker in normalized
+                for marker in (
+                    "planeta",
+                    "astro",
+                    "globo",
+                    "habit",
+                    "mundo",
+                    "atmosfera",
+                    "sistema solar",
+                )
+            )
+            if mythological_saturn and not planetary_context:
+                return {
+                    "matched": False,
+                    "primary_matched": False,
+                    "density": 0.0,
+                    "earlyness": 0.0,
+                    "cohesion": 0.0,
+                }
+
         # Verificar se TODOS os stems principais estão presentes para multi-termo
-        stems_present = [stem for stem in stems if stem in normalized]
+        stems_present = [
+            stem for stem in stems if self._stem_matches(normalized, stem)
+        ]
 
         # Se houver mais de um stem focal, exigimos que todos estejam presentes
         if len(stems) > 1 and len(stems_present) < len(stems):
@@ -431,13 +749,16 @@ class RetrievalService:
                 "primary_matched": False,
                 "density": 0.0,
                 "earlyness": 0.0,
+                "cohesion": 0.0,
             }
 
         total_hits = 0
         primary_hits = 0
         first_position: int | None = None
+        positions_by_stem: list[list[int]] = []
         for idx, stem in enumerate(stems):
-            matches = list(re.finditer(re.escape(stem), normalized))
+            matches = self._stem_matches(normalized, stem)
+            positions_by_stem.append([match.start() for match in matches])
             if matches:
                 total_hits += len(matches)
                 if idx == 0:
@@ -451,6 +772,7 @@ class RetrievalService:
                 "primary_matched": False,
                 "density": 0.0,
                 "earlyness": 0.0,
+                "cohesion": 0.0,
             }
 
         primary_matched = primary_hits > 0
@@ -460,12 +782,31 @@ class RetrievalService:
             earlyness = 0.0
         else:
             earlyness = max(0.0, 1.0 - (first_position / max(1, len(normalized))))
+        cohesion = 1.0
+        if len(positions_by_stem) > 1 and all(positions_by_stem):
+            closest_span = min(
+                max(combo) - min(combo)
+                for combo in itertools.product(*positions_by_stem)
+            )
+            cohesion = max(0.0, 1.0 - closest_span / 600.0)
         return {
             "matched": True,
             "primary_matched": primary_matched,
             "density": density,
             "earlyness": earlyness,
+            "cohesion": cohesion,
         }
+
+    @staticmethod
+    def _stem_matches(normalized_text: str, stem: str) -> list[re.Match[str]]:
+        if not normalized_text or not stem:
+            return []
+        matches: list[re.Match[str]] = []
+        for variant in focus_stem_variants(stem):
+            matches.extend(
+                re.finditer(rf"\b{re.escape(variant)}\w*", normalized_text)
+            )
+        return sorted(matches, key=lambda match: match.start())
 
     @staticmethod
     def _is_low_information(text: str) -> bool:
@@ -509,14 +850,24 @@ class RetrievalService:
     ) -> list[dict[str, Any]]:
         if not merged or topk <= 0:
             return []
+        substantive = [
+            item
+            for item in merged
+            if not self._is_index_like(
+                str(item.get("text", "")), str(item.get("file_name", ""))
+            )
+        ]
+        # Indices servem para localizar o texto, nao para sustentar a resposta.
+        # So os usamos como ultimo recurso quando nenhuma pagina integral foi achada.
+        candidates = substantive or merged
         if not coverage_request:
-            return merged[:topk]
+            return candidates[:topk]
 
         by_doc: dict[str, list[dict[str, Any]]] = {}
-        for item in merged:
+        for item in candidates:
             by_doc.setdefault(item["doc_id"], []).append(item)
         if len(by_doc) <= 1:
-            return merged[:topk]
+            return candidates[:topk]
 
         doc_order = sorted(
             by_doc.keys(),
@@ -546,7 +897,7 @@ class RetrievalService:
             level += 1
 
         if len(selected) < topk:
-            for candidate in merged:
+            for candidate in candidates:
                 chunk_id = str(candidate.get("chunk_id"))
                 if chunk_id in selected_ids:
                     continue

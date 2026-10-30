@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from app.db.database import Database
@@ -104,20 +105,13 @@ class HighlightService:
         if direct >= 0:
             return direct, direct + len(snippet)
 
-        compact_snippet = " ".join(snippet.split())
-        if not compact_snippet:
+        tokens = snippet.split()
+        if not tokens:
             return None, None
-        compact_page = " ".join(page_text.split())
-        compact_pos = compact_page.find(compact_snippet)
-        if compact_pos < 0:
-            return None, None
-
-        # Approximate mapping back to original page string by matching the first token.
-        first_token = compact_snippet.split()[0]
-        token_pos = page_text.find(first_token)
-        if token_pos < 0:
-            return None, None
-        return token_pos, token_pos + len(compact_snippet)
+        # Match whitespace flexibly without losing positions in the original page.
+        # Looking up the first token separately highlights an unrelated occurrence.
+        match = re.search(r"\s+".join(re.escape(token) for token in tokens), page_text)
+        return match.span() if match else (None, None)
 
     @staticmethod
     def _safe_json(raw: str | None) -> dict[str, Any] | None:

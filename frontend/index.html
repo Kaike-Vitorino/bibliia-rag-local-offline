@@ -1,16 +1,38 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Merriweather:ital,wght@0,300;0,400;0,700;1,300&display=swap" rel="stylesheet" />
-    <title>Local RAG</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="Explore seu acervo com respostas fundamentadas, citações rastreáveis e leitura confortável." />
+    <meta name="theme-color" content="#14120f" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f7f3ec" media="(prefers-color-scheme: light)" />
+    <meta name="color-scheme" content="dark light" />
+
+    <!--
+      Fontes servidas localmente (public/fonts) para o app funcionar sem internet.
+      Pre-carrega apenas os arquivos usados na primeira pintura.
+    -->
+    <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/archivo-400-latin.woff2" />
+    <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/newsreader-400-latin.woff2" />
+    <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/fraunces-600-latin.woff2" />
+
+    <title>BiblioAI · Seu acervo, novas descobertas</title>
+
+    <script>
+      // Aplica o tema antes da primeira pintura para evitar flash de cor errada.
+      (function () {
+        try {
+          var saved = localStorage.getItem("biblioai-theme");
+          if (saved !== "light" && saved !== "dark") saved = "dark";
+          document.documentElement.dataset.theme = saved;
+        } catch (e) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-
